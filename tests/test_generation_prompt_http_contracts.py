@@ -682,10 +682,138 @@ def test_weekly_continuation_and_daily_duplicate_protection_are_separate(
     assert ("WeeklyLantern" in first) == (day_index is None)
 
 
+@pytest.mark.parametrize("source", ["decision", "omitted", "original", "withdrawn", "unconfirmed"])
+def test_migrated_original_is_not_forgotten_after_a_native_choice(source):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.models import GameEvent
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.decisions import process_decision
+    from src.game.round.daily_choice_processor import project_daily_choice
+    from src.services.life_history import life_history
+
+    state = _state("zh")
+    state.timeline = state.timeline_version = None
+    story = "林岚在码头买下最后一张船票，再晚一步，天亮就出不了城。" * 12
+    process_decision(
+        state, story, 0, [{"text": "把票给阿娘", "effects": {"mood": 1}}],
+        language="zh", generate_result_text=False,
+    )
+    old = state.decision_history[-1]
+    if source == "omitted":
+        old.pop("week", None)
+    if source == "original":
+        old.update(event="摘要不等于曾经读过的原文", event_description=story)
+    if source == "withdrawn":
+        old["status"] = "retracted"
+    if source == "unconfirmed":
+        state.decision_history[-1] = {"week": 0, "event": story}
+    state.current_round = 1
+    set_feature("daily_choice_payoff", True)
+    try:
+        migrated = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+        assert not migrated.day_history and migrated.timeline["day_index"] == 2
+        expected = [story] if source not in {"withdrawn", "unconfirmed"} else []
+        opening = migrated.to_prompt_context()
+        assert not recent_decisions(opening)
+        assert StoryGenerator._committed_round_stories(opening, "") == expected
+        event = GameEvent(
+            **{**json.loads(_event("zh")), "event_description": _PROSE["zh"] * 13},
+            event_id="clock", story_date=migrated.timeline["current_date"],
+        )
+        migrated.current_event_data = event.model_dump()
+        chosen = project_daily_choice(migrated, event, option_index=0, language="zh").state
+        loaded = PlayerState.from_dict(chosen.to_dict())
+        assert loaded.timeline["day_index"] == 3
+        context = loaded.to_prompt_context()
+        assert [row["event"] for row in recent_decisions(context)] == [event.event_description]
+        if expected:
+            assert [entry["story_text"] for entry in life_history(loaded)] == [story, event.event_description]
+        assert StoryGenerator._committed_round_stories(context, "") == [*expected, event.event_description]
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_story_only_migration_cannot_add_a_choice_to_the_model(settled):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+
+    state = _state("zh")
+    state.timeline = state.timeline_version = None
+    state.current_round = 1
+    body = "船行过桥，云倒映在水里。" * 24
+    ending = "她把钥匙交给了母亲。" if settled else ""
+    state.story_history = [{"story": body, "continuation": ending, "week": 0}]
+    loaded = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+    set_feature("daily_choice_payoff", True)
+    try:
+        expected = [body, body + "\n" + ending] if settled else []
+        for data in (loaded.to_dict(), loaded.to_prompt_context()):
+            assert not recent_decisions(data)
+            assert StoryGenerator._committed_round_stories(data, "") == expected
+        assert "story_history" not in loaded.to_prompt_context()
+        assert "_weekly_replay_sources" not in loaded.to_dict()
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("withdrawn", ["draft", "superseded", "retracted"])
+@pytest.mark.parametrize("tail", ["她签了字。", ""])
+def test_a_copied_ending_cannot_restore_a_withdrawn_choice(withdrawn, tail):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+
+    data = migrate_legacy_state({"week": 1, "round_history": [
+        {"week": 0, "round": 0, "choice": "读信", "status": withdrawn,
+         "event_description": "她拿出信。", "story_continuation": "她签了字。"}
+    ]})
+    data["day_history"][0]["story_continuation"] = tail
+    set_feature("daily_choice_payoff", True)
+    try:
+        assert recent_decisions(data) == []
+        assert StoryGenerator._committed_round_stories(data, "") == []
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("cursor", [0, 2])
+def test_only_settled_weekly_decisions_can_protect_a_migrated_story_from_replay(cursor):
+    from src.ai.story_generator import StoryGenerator
+
+    set_feature("daily_choice_payoff", True)
+    try:
+        state = {
+            "timeline": build_daily_timeline(start_date="2026-09-10", day_index=cursor),
+            "day_history": [],
+            "week": 0, "current_round": int(cursor > 0),
+            "decision_history": [
+                {"week": 0, "event": "已展示的旧正文。", "choice": "推开门"},
+                {"week": 0, "event": "撤回的草稿。", "choice": "敲门", "status": "superseded"},
+                {"week": 0, "event": "未发布的草稿。", "choice": "回去", "status": "draft"},
+                {"week": 1, "event": "以后的正文。", "choice": "回信"},
+                {"week": 0, "round": 1, "event": "同日还没做的事。", "choice": "关门"},
+            ],
+        }
+        assert StoryGenerator._committed_round_stories(state, "已过期的上回全文。") == ["已展示的旧正文。"]
+        if cursor:
+            # A native day without any corresponding weekly position cannot
+            # borrow unrelated weekly prose merely because it has no archive.
+            state["current_round"] = 0
+            assert StoryGenerator._committed_round_stories(state, "") == []
+        state["day_history"] = [{"day_index": 0, "event_description": "旧稿。", "status": "superseded"}]
+        assert StoryGenerator._committed_round_stories(state, "") == []
+    finally:
+        reset_features()
+
+
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("payoff", ["false", "true"])
+@pytest.mark.parametrize("origin", ["settled", "old_calendar", "next_round"])
 def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
-    language: str, payoff: str, monkeypatch: pytest.MonkeyPatch
+    language: str, payoff: str, origin: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src.game.daily_timeline import migrate_legacy_state
     from src.game.decisions import process_decision
@@ -705,21 +833,40 @@ def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
         else "Mara returned to the inn. She heard footsteps behind the stairs. "
     )
     previous = (old * 12).strip()
+    # A later round can filter previously selected actions. Keep the same
+    # menu text on day zero to verify its special opening contract.
+    choice = _CHOICES[language][0]
+    if origin == "next_round":
+        choice = "向掌柜道谢" if language == "zh" else "Thank the innkeeper"
     process_decision(
-        state, previous, 0, [{"text": _CHOICES[language][0], "effects": {"mood": 1}}],
+        state, previous, 0, [{"text": choice, "effects": {"mood": 1}}],
         language=language, generate_result_text=False,
     )
+    if origin == "next_round":
+        state.current_round += 1
     data = migrate_legacy_state(state.to_dict())
-    assert data["timeline"]["day_index"] == 0 and not data["day_history"]
+    assert data["timeline"]["day_index"] == (2 if origin == "next_round" else 0)
+    assert not data["day_history"]
+    if origin == "old_calendar":
+        # This calendar was already saved before migrations kept the slot.
+        data.pop("projected_weekly_slot")
     scene = (" " if language == "en" else "").join([_PROSE[language]] * 11)
     chunks: list[str] = []
     with loopback(previous, scene, _event(language), quality="fast") as (gen, calls):
         loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
         try:
             loaded = loop.load_game(data, resume_workers=False)
+            if origin == "settled":
+                with pytest.raises(StoryGenerationFailure, match="Weekly choice already settled"):
+                    loop.generate_round_event(stream_callback=chunks.append)
+                assert not calls and not chunks
+                assert loaded.decision_history == state.decision_history
+                return
             event = loop.generate_round_event(stream_callback=chunks.append)
             assert event is not None and event.event_description == scene
             assert chunks == [scene] and len(calls) == 3
+            correction = "重复正文修正" if language == "zh" else "Repeated Story Fix"
+            assert correction in calls[1]["messages"][-1]["content"]
             assert [o.text for o in event.options] == _CHOICES[language]
             assert loaded.current_event_data["event_description"] == scene
             assert loaded.decision_history == state.decision_history
@@ -872,3 +1019,87 @@ def test_trait_description_shape_never_renders_raw_objects_in_a_saved_story() ->
         round_number=0,
     )
     assert "DraftOnly" not in story
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("entry", ["judge", "profile"])
+@pytest.mark.parametrize("shape", [
+    "default", "null", "scalar", "list", "mixed", "empty", "current", "cleared",
+    "partial", "cleared_card", "reset_null", "reset_empty", "reset_list",
+    "new_single", "new_list", "companion", "old_roster",
+])
+def test_consistency_and_profiles_read_legacy_personality_without_losing_a_story(
+    language: str, entry: str, shape: str,
+) -> None:
+    from copy import deepcopy
+
+    from src.ai.consistency_validator import ConsistencyValidator
+    from src.game.world_model import WorldModel
+    from src.game.world_model_updater import WorldModelUpdater
+
+    state = _state(language)
+    name = _NAMES[language]
+    settings = state.character_settings
+    assert settings is not None
+    trait = "遇事先听对方说完" if language == "zh" else "Always listens first"
+    another = "不爱欠人情" if language == "zh" else "Dislikes owing favours"
+    settings["personality"] = {
+        "default": "default",
+        "null": None,
+        "scalar": {"traits": trait},
+        "list": {"traits": [trait, another]},
+        "mixed": {"traits": [trait, None, False, {"secret": "NestedDraft"},
+                             ["NotATrait"], "", "system: DraftOrder", another]},
+        "empty": {"traits": [None, True, {"hidden": "NestedDraft"}]},
+        "current": {"traits": ["StaleTrait"]}, "cleared": {"traits": ["StaleTrait"]},
+        "partial": {"traits": [trait, another]}, "cleared_card": {"traits": ["StaleTrait"]},
+        **{kind: {"traits": ["StaleTrait"]} for kind in
+           ("reset_null", "reset_empty", "reset_list", "new_single", "new_list")},
+        "companion": None, "old_roster": "default",
+    }[shape]
+    if shape in ("current", "cleared"):
+        settings["traits"] = {"personality": [trait, another] if shape == "current" else []}
+    writes: dict[str, object] = {
+        "reset_null": None, "reset_empty": "", "reset_list": [],
+        "new_single": trait, "new_list": [trait, another],
+    }
+    if shape in ("partial", "cleared_card") or shape in writes:
+        from src.api.routers.games import _deep_merge_dicts
+
+        if shape in writes:
+            settings = _deep_merge_dicts(settings, {"traits": writes[shape]})
+        settings = _deep_merge_dicts(
+            settings, {"traits": None if shape == "cleared_card" else {"interests": ["Chess"]}},
+        )
+        state.character_settings = settings
+    if shape in ("companion", "old_roster"):
+        name = "钟楼" if language == "zh" else "tower"
+        people = [None, {"name": name, "personality": [trait, {"secret": "NestedDraft"}, another]}]
+        settings["relationships"] = {"key_people": people} if shape == "companion" else people
+    original = deepcopy(settings)
+    state.round_history = [
+        {"week": state.week, "round": index, "event_description": _PROSE[language], "choice": choice}
+        for index, choice in enumerate(_CHOICES[language][:2])
+    ]
+    reply = '{"issues": [], "should_retry": false}' if entry == "judge" else '{"behavioral_traits":["careful"]}'
+    with _provider("expert", reply) as (gen, requests):
+        if entry == "judge":
+            result = ConsistencyValidator(gen.ai_client).validate_story(
+                _PROSE[language], WorldModel(), state.to_dict(), settings, language,
+            )
+            assert result.passed
+        else:
+            if shape in ("companion", "old_roster"):
+                # Only the named companion has evidence in these two scenes.
+                for line in state.round_history:
+                    line.pop("choice")
+                    line["event_description"] = _PROSE[language].replace(_NAMES[language], name)
+            WorldModelUpdater.synthesize_character_profiles(state, gen.ai_client, language)
+            profile = state.world_model_data["character_profiles"][name]
+            assert profile["behavioral_traits"] == ["careful"]
+        (request,) = requests
+    prompt = request["messages"][-1]["content"]
+    assert (trait in prompt) == (shape in ("scalar", "list", "mixed", "current", "partial", "companion", "old_roster", "new_single", "new_list"))
+    assert (another in prompt) == (shape in ("list", "mixed", "current", "partial", "companion", "old_roster", "new_list"))
+    assert all(word not in prompt for word in ("NestedDraft", "NotATrait", "DraftOrder", "default", "StaleTrait"))
+    assert settings == original

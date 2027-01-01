@@ -1,14 +1,13 @@
 """Integration tests for character-settings patch and narrative style separation."""
 
-from unittest.mock import MagicMock, patch
-
+import pytest
 from fastapi.testclient import TestClient
 
-from src.api.deps import get_current_user
 from src.api.main import app
-import pytest
+from tests.character_settings_fixture import settings_draft
+from tests.story_snapshot_fixture import snapshots
 
-pytestmark = [pytest.mark.integration]
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("story_edit_db")]
 
 
 client = TestClient(app)
@@ -19,39 +18,26 @@ class TestCharacterSettingsPatchStyleBoundary:
 
     def test_character_settings_endpoint_persists_without_auto_matching_style(self):
         """PATCH saves character settings; narrative style remains a separate endpoint."""
-        db = MagicMock()
-        db.load_saved_game.return_value = {
+        existing_state = {
             "player_name": "StyleBoundary",
             "week": 0,
             "age": 25,
             "character_settings": {"era": {"year": 1990, "era_description": "modern"}},
             "narrative_style_id": "chinese_classic_saga",
         }
-        db.save_game_progress.return_value = True
-
-        previous_auth_override = app.dependency_overrides.get(get_current_user)
-        app.dependency_overrides[get_current_user] = lambda: 1
-        try:
-            with patch("src.api.routers.games.get_db", return_value=db):
-                resp = client.patch(
-                    "/api/games/1/character-settings",
-                    json={
-                        "character_settings": {
-                            "family": {
-                                "family_members": [{"name": "father", "role": "father"}],
-                            }
-                        }
-                    },
-                    headers={"Authorization": "Bearer test_token"},
-                )
-        finally:
-            if previous_auth_override is None:
-                app.dependency_overrides.pop(get_current_user, None)
-            else:
-                app.dependency_overrides[get_current_user] = previous_auth_override
-
+        game_id, headers = settings_draft(existing_state)
+        resp = client.patch(
+            f"/api/games/{game_id}/character-settings",
+            json={
+                "character_settings": {
+                    "family": {"family_members": [{"name": "father", "role": "father"}]},
+                }
+            },
+            headers=headers,
+        )
         assert resp.status_code == 200
-        saved_state = db.save_game_progress.call_args.args[1].to_dict()
+        (saved_state,) = snapshots(game_id)
+        assert saved_state["narrative_style_id"] == "chinese_classic_saga"
         assert saved_state["character_settings"]["family"]["family_members"][0]["name"] == "father"
         assert "narrative_style_id" not in saved_state["character_settings"]
 

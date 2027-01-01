@@ -150,9 +150,9 @@ export const PlayPhaseContent = memo(function PlayPhaseContent({
                   历史回顾 · 只读
                 </p>
                 <h2 className="text-base font-medium text-[var(--text-primary)]">
-                  第 {(historyPosition?.week ?? 0) + 1} 周 · 第{
-                    (historyPosition?.round ?? 0) + 1
-                  } 轮
+                  {historyPosition
+                    ? `第 ${historyPosition.week + 1} 周 · 第${historyPosition.round + 1} 轮`
+                    : "往期故事"}
                 </h2>
               </div>
               <Button

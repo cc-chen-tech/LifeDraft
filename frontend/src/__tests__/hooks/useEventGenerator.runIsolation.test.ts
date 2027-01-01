@@ -248,8 +248,11 @@ describe('useEventGenerator run isolation', () => {
   });
 
   it.each([
-    ['heartbeat status', (callbacks: StreamCallbacks) => callbacks.onStatus?.({ phase: 'generating_story', heartbeat: true })],
-    ['ordinary status', (callbacks: StreamCallbacks) => callbacks.onStatus?.({ phase: 'validating' })],
+    ['heartbeat status', (callbacks: StreamCallbacks) => callbacks.onActivity?.('status')],
+    ['ordinary status', (callbacks: StreamCallbacks) => {
+      callbacks.onActivity?.('status');
+      callbacks.onStatus?.({ phase: 'validating' });
+    }],
     ['story', (callbacks: StreamCallbacks) => callbacks.onStory?.('仍在继续的正文')],
   ] as const)('resets the continuous inactivity deadline after %s activity', async (_name, sendActivity) => {
     jest.useFakeTimers();

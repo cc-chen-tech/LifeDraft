@@ -1100,6 +1100,8 @@ def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
     event = _event()
     event.options[1].likely_choice = True
     state.current_event_data = event.model_dump()
+    # Publication serializes with saves on the owning game row.
+    setup.add(Game(game_id=71, initial_state=state.to_dict()))
     _persist_settlement(setup, 71, state)
     repository = DailyRecommendedPrefetchRepository(setup)
     task = repository.enqueue(
@@ -1263,6 +1265,7 @@ def test_prefetch_worker_rejects_story_for_wrong_date(db_engine, monkeypatch) ->
     event = _event()
     event.options[1].likely_choice = True
     state.current_event_data = event.model_dump()
+    setup.add(Game(game_id=711, initial_state=state.to_dict()))
     _persist_settlement(setup, 711, state)
     task = DailyRecommendedPrefetchRepository(setup).enqueue(
         game_id=711,

@@ -113,6 +113,7 @@ def daily_writer_days(player_state: Any) -> Optional[list[dict[str, Any]]]:
     days = writing_days(
         getattr(player_state, "timeline", None) or {},
         getattr(player_state, "day_history", None) or [],
+        player_state,
     )
     for day in days:
         # The selected text is final. A cleared answer cannot fall back to a menu index.

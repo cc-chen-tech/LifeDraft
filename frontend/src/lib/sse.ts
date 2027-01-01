@@ -46,7 +46,7 @@ export interface StreamCallbacks {
   onActivity?: (kind: StreamActivityKind) => void;
 }
 
-function parseSSEStream(reader: ReadableStreamDefaultReader<Uint8Array>, callbacks: StreamCallbacks, diagnostic: { gameId?: number; operationId?: string; requestId?: string } = {}): Promise<void> {
+export function parseSSEStream(reader: ReadableStreamDefaultReader<Uint8Array>, callbacks: StreamCallbacks, diagnostic: { gameId?: number; operationId?: string; requestId?: string } = {}): Promise<void> {
   const decoder = new TextDecoder();
   let buffer = '';
   let currentEventType: string | null = null;
@@ -207,7 +207,9 @@ function parseSSEStream(reader: ReadableStreamDefaultReader<Uint8Array>, callbac
                   ? rawStatus as StreamStatusPayload
                   : { phase: '' };
                 callbacks.onActivity?.("status");
-                callbacks.onStatus?.(statusData);
+                // A keepalive extends the connection, never the story state.
+                // Older servers can repeat a numbered retry as a heartbeat.
+                if (statusData.heartbeat !== true) callbacks.onStatus?.(statusData);
                 currentEventType = null;
                 // P-修复：status 事件也会消费掉前面 id: 行的 event id，
                 // 必须在此重置，否则下一个 data 行会带出陈旧 id 污染重连游标。
@@ -342,6 +344,7 @@ async function fetchSSEWithRetry(
 
 interface ChoiceStreamOptions {
   signal?: AbortSignal;
+  sourceDigest?: string;
   eventId?: string;
   revision?: number;
   saveBranch?: string;
@@ -351,7 +354,7 @@ interface ChoiceStreamOptions {
 function choiceHeaders(options?: ChoiceStreamOptions) {
   return {
     'Content-Type': 'application/json',
-    ...storyBranchHeaders(options?.saveBranch),
+    ...storyBranchHeaders(options?.saveBranch, options?.sourceDigest),
     ...(options?.lastEventId === undefined ? {} : { 'Last-Event-ID': String(options.lastEventId) }),
   };
 }

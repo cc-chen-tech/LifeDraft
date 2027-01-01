@@ -5,12 +5,28 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date, timedelta
 import re
-from typing import Any, Dict, MutableMapping
+from typing import Any, Dict, MutableMapping, Optional
+
+from pydantic import TypeAdapter
 
 
 DAILY_TIMELINE_VERSION = 2
 DAILY_TIMELINE_TOTAL_DAYS = 96 * 7
 _LEGACY_ROUND_DAY_OFFSETS = (0, 2, 6)
+
+
+_WEEKLY_COORDINATE = TypeAdapter(int)
+
+
+def weekly_slot(week: Any, current_round: Any) -> Optional[tuple[int, int]]:
+    """Use the same integer conversion as PlayerState for legacy weekly coordinates."""
+    try:
+        return (
+            _WEEKLY_COORDINATE.validate_python(week),
+            _WEEKLY_COORDINATE.validate_python(current_round),
+        )
+    except ValueError:
+        return None
 
 
 def is_daily_timeline(value: Any) -> bool:
@@ -111,10 +127,19 @@ def first_monday_of_year(year: int) -> date:
     return first + timedelta(days=(7 - first.isoweekday() + 1) % 7)
 
 
+def _legacy_date_part(value: Any) -> int:
+    # Only date projection historically truncated fractional numbers.
+    # Settlement and edit authority always compare unrounded weekly slots.
+    try:
+        return max(0, int(value or 0))
+    except ValueError:
+        return max(0, _WEEKLY_COORDINATE.validate_python(value))
+
+
 def legacy_position_day_index(week: Any, round_number: Any) -> int:
     """Map a v1 three-round position to its observed daily offset."""
-    safe_week = max(0, int(week or 0))
-    safe_round = max(0, int(round_number or 0))
+    safe_week = _legacy_date_part(week)
+    safe_round = _legacy_date_part(round_number)
     offset = (
         _LEGACY_ROUND_DAY_OFFSETS[safe_round]
         if safe_round < len(_LEGACY_ROUND_DAY_OFFSETS)
@@ -155,11 +180,26 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
         return migrated
 
     start = first_monday_of_year(_extract_legacy_era_year(migrated))
+    from src.game.weekly_records import weekly_history_blocks
+
+    pending = migrated.get("current_event_data")
+    slot = weekly_slot(migrated.get("week", 0), migrated.get("current_round", 0))
+    answered = None
     day_history = []
     latest_completed_index = -1
     for legacy_entry in migrated.get("round_history") or []:
         if not isinstance(legacy_entry, dict):
             continue
+        if (
+            isinstance(pending, dict) and slot is not None
+            and weekly_slot(legacy_entry.get("week", 0), legacy_entry.get("round", 0)) == slot
+        ):
+            if answered is None:
+                answered = weekly_history_blocks(migrated, slot)
+            if not answered:
+                # The menu is still live. Keep the draft in round_history,
+                # without inventing a completed day ahead of the reader.
+                continue
         entry = deepcopy(legacy_entry)
         index = legacy_position_day_index(entry.get("week"), entry.get("round"))
         story_date = (start + timedelta(days=index)).isoformat()
@@ -192,14 +232,7 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
             }
         )
 
-    pending = migrated.get("current_event_data")
-    # Some weekly writers saved the selected event alongside its settlement.
-    # Apply the same slot check as the loader before assigning a calendar date
-    # or a pending marker, including when a default zero cursor was omitted.
-    weekly_slot = int(migrated.get("week") or 0), int(migrated.get("current_round") or 0)
-    if isinstance(pending, dict) and any(
-        (row["legacy_week"], row["legacy_round"]) == weekly_slot for row in day_history
-    ):
+    if answered:
         migrated["current_event_data"] = pending = None
     if isinstance(pending, dict):
         current_index = legacy_position_day_index(
@@ -224,6 +257,15 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
     )
     migrated["timeline_version"] = DAILY_TIMELINE_VERSION
     migrated["day_history"] = day_history
+    # An answered slot may have only a decision or story mirror, with no
+    # chapter from which to derive a scene. Preserve its origin across saves.
+    migrated.pop("projected_weekly_event_id", None)
+    if slot is not None and current_index == legacy_position_day_index(*slot):
+        migrated["projected_weekly_slot"] = list(slot)
+        # Only the weekly source can distinguish a real day:N ID from the
+        # identical fallback assigned above, even if a revision survived.
+        if isinstance(pending, dict) and pending.get("event_id") == f"day:{current_index}":
+            migrated["projected_weekly_event_id"] = pending["event_id"]
     if isinstance(pending, dict):
         from src.game.pending_weekly_scene import remember_pending_scene
 

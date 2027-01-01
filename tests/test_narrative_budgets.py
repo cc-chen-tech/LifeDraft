@@ -367,3 +367,26 @@ def test_legacy_budget_import_adapts_to_unified_budget_when_enabled(
     )
     assert expert.allow_quick_regeneration is True
     assert expert.allow_ai_consistency is True
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", [NarrativeKind.OPENING, NarrativeKind.CONTINUATION])
+def test_expired_edit_does_not_announce_a_prose_restart(kind, language):
+    from src.ai.prose_length import generate_bounded_prose
+
+    now = 0.0
+    budget = resolve_narrative_budget(kind, GenerationOperation.GENERATE, "fast", language)
+    assert budget.total_deadline_seconds is not None
+    tracker = GenerationCallTracker(budget, clock=lambda: now)
+    phases = []
+
+    def draft(_prompt):
+        nonlocal now
+        tracker.consume("prose")
+        now = budget.total_deadline_seconds
+        return "雪" * 2000 + "。" if language == "zh" else "Snow. " * 2000
+
+    with pytest.raises(GenerationDeadlineExceeded):
+        generate_bounded_prose("snow", tracker, draft, status_callback=phases.append)
+    assert tracker.total_calls == 1
+    assert "retry" not in phases

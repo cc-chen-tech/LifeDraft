@@ -432,6 +432,12 @@ def test_duplicate_choice_sync_returns_latest_saved_result_real_db(client: TestC
             json={"option_index": 0},
             headers={"Authorization": f"Bearer {token}"},
         )
+        assert response.status_code == 409 and "陈思颖" not in response.text
+        response = client.post(
+            f"/api/games/{game_id}/choice-sync",
+            json={"option_index": 0, "event_id": "meeting", "revision": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
 
         assert response.status_code == 200
         assert response.json() == {
@@ -494,13 +500,19 @@ def test_duplicate_custom_choice_sync_returns_latest_saved_result_real_db(
         token = create_token(int(user.user_id))
         response = client.post(
             f"/api/games/{game_id}/custom-choice-sync",
-            json={"custom_text": "继续确认明天安排"},
+            json={"custom_text": "继续确认明天安排", "event_id": "meeting", "revision": 1},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 409 and "陈思颖" not in response.text
         response = client.post(
             f"/api/games/{game_id}/custom-choice-sync",
             json={"custom_text": "致电陈思颖确认明天安排"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 409 and "陈思颖" not in response.text
+        response = client.post(
+            f"/api/games/{game_id}/custom-choice-sync",
+            json={"custom_text": "致电陈思颖确认明天安排", "event_id": "meeting", "revision": 1},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 200

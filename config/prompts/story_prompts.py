@@ -33,7 +33,8 @@ from src.ai.budgets import (
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_timeline import normalize_daily_timeline
-from src.game.relationship_authority import build_required_cast_constraints
+from src.game.profile_name import looks_like_generated_session_name
+from src.game.relationship_authority import build_required_cast_constraints, companion_context
 from src.game.story_origin import dated_story_era
 
 _LEGACY_EVENT_PARAGRAPH_ZH = (
@@ -62,10 +63,6 @@ def _clean_protagonist_name(raw_name: Any) -> str:
     if not raw_name:
         return ""
     return sanitize_persisted_player_name(str(raw_name)).strip()
-
-
-def _looks_like_generated_session_name(name: str) -> bool:
-    return bool(re.search(r"(测试|test|heartbeat|心跳).*\d", name, re.IGNORECASE))
 
 
 def _extract_marked_protagonist_name(value: Any) -> str:
@@ -127,7 +124,7 @@ def resolve_protagonist_name(
     )
 
     if explicit_clean and not (
-        settings_clean and _looks_like_generated_session_name(explicit_clean)
+        settings_clean and looks_like_generated_session_name(explicit_clean)
     ):
         return explicit_clean
     return settings_clean or explicit_clean or player_clean
@@ -639,7 +636,9 @@ def _get_english_prompt(
     energy = player_state.get("energy", 70)
     mood = player_state.get("mood", 60)
     knowledge = player_state.get("knowledge", 50)
-    relationships = player_state.get("relationships", {})
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
 
     rel_str = ", ".join(
         [f"{name}({affinity})" for name, affinity in relationships.items()]
@@ -849,7 +848,9 @@ def _get_chinese_prompt(
     rounds_per_week = player_state.get("rounds_per_week", 3)
     # ★ 计算总章节号（从1开始），强制LLM使用正确的章节号
     total_chapter = week * rounds_per_week + current_round + 1
-    relationships = player_state.get("relationships", {})
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
 
     rel_str = "，".join(
         [f"{name}({affinity})" for name, affinity in relationships.items()]
@@ -1527,7 +1528,9 @@ def get_options_only_prompt(
     Returns:
         Formatted prompt string
     """
-    relationships = player_state.get("relationships", {})
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
     collected = _collect_available_people(character_settings)
     available_people = [p.get("name", "") for p in collected if p.get("name")]
 
@@ -1755,10 +1758,10 @@ def get_story_only_prompt(
             character_settings,
         )
     )
-    relationships = player_state.get("relationships", {})
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
+    relationships = companion_context(player_state, "relationships", protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (
@@ -2180,10 +2183,10 @@ def get_round_event_prompt(
             character_settings,
         )
     )
-    relationships = player_state.get("relationships", {})
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
+    relationships = companion_context(player_state, "relationships", protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (

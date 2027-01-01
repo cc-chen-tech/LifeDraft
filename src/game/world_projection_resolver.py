@@ -338,6 +338,7 @@ def _hard_world_model(
     proxy = SimpleNamespace(
         week=narrative_week(player_state),
         age=getattr(player_state, "age", None),
+        saved_player_name=getattr(player_state, "saved_player_name", player_name),
         player_name=player_name,
         character_settings=character_settings,
         established_facts=hard_facts,

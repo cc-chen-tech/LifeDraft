@@ -15,6 +15,7 @@
  */
 
 import { test, expect, Page, BrowserContext, APIRequestContext } from '@playwright/test';
+import { chooseSavedDay } from './helpers/saved-choice';
 import { ensureAuthenticated, registerUser, API_URL } from './helpers/auth';
 import { startNetworkMonitoring, waitForNetworkIdle, formatNetworkErrors } from './helpers/network-monitor';
 
@@ -511,6 +512,28 @@ test.describe('D. Constraint Validation', () => {
 // E. Game Lifecycle - 游戏生命周期测试
 // ============================================================================
 
+test('E2. create → play multiple rounds → verify story continuity', async ({ context }) => {
+  test.setTimeout(120_000);
+  expect(await registerUser(context, '连续两天的故事')).not.toBeNull();
+  const result = await createGameWithStyle(context, {
+    playerName: 'Lifecycle_MultiRound',
+    narrativeStyleId: 'police_procedural',
+    lifeVision: '破获连环悬案',
+  });
+
+  expect(result).not.toBeNull();
+  const gameId = result!.game_id;
+
+  const first = await chooseSavedDay(context, gameId, 0);
+  const second = await chooseSavedDay(context, gameId, 1);
+  const [yesterday, today] = second.history;
+  expect(yesterday.event_id).toBe(first.history[0].event_id);
+  expect(yesterday.choice).toBe(first.history[0].choice);
+  expect(yesterday.event_description).toBe(first.history[0].event_description);
+  expect(today.event_id).not.toBe(yesterday.event_id);
+  expect(today.event_description).not.toBe(yesterday.event_description);
+});
+
 test.describe('E. Game Lifecycle with Narrative Systems', () => {
   test.setTimeout(120_000);
 
@@ -548,37 +571,6 @@ test.describe('E. Game Lifecycle with Narrative Systems', () => {
     expect(gameData!.player_state).toBeDefined();
     const playerState = gameData!.player_state as Record<string, unknown>;
     expect(playerState).toBeDefined();
-  });
-
-  test('E2. create → play multiple rounds → verify story continuity', async () => {
-    test.skip(await skipIfBackendUnavailable(context), '后端 API 不可达，跳过测试');
-
-    const result = await createGameWithStyle(context, {
-      playerName: 'Lifecycle_MultiRound',
-      narrativeStyleId: 'police_procedural',
-      lifeVision: '破获连环悬案',
-    });
-
-    expect(result).not.toBeNull();
-    const gameId = result!.game_id;
-
-    // 通过同步 API 提交选择（避免 SSE 复杂性）
-    const choiceResponse = await context.request.post(
-      `${API_URL}/api/games/${gameId}/choice-sync`,
-      { data: { option_index: 0 } }
-    );
-
-    // 选择可能成功或失败（取决于游戏是否已生成选项）
-    if (choiceResponse.ok()) {
-      // 验证选择后游戏状态更新
-      const updatedState = await getGameState(context, gameId);
-      expect(updatedState).not.toBeNull();
-      expect(updatedState!.game_id).toBe(gameId);
-    }
-
-    // 无论选择是否成功，游戏应该仍然可加载
-    const finalState = await getGameState(context, gameId);
-    expect(finalState).not.toBeNull();
   });
 
   test('E3. create → save → reload → verify narrative state preserved', async () => {

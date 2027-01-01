@@ -112,6 +112,11 @@ class DailyChoiceProcessor:
         if not event_id or revision < 1:
             raise ValueError("missing_event_version")
 
+        from src.game.weekly_choices import weekly_slot_blocked
+
+        if weekly_slot_blocked(live) or (state is not live and weekly_slot_blocked(state)):
+            raise ValueError("stale_event_revision")
+
         duplicate = self._find_duplicate(state, event_id, revision, option_index)
         if duplicate is not None:
             return duplicate
@@ -153,6 +158,14 @@ class DailyChoiceProcessor:
         requested = deepcopy(option.effects)
         applied, warnings = self._normalize_effects(state, requested)
         staged = state.model_copy(deep=True)
+        # Only the calendar day projected from a live weekly menu owns its
+        # original draft. Later days may retain the same frozen weekly cursor.
+        from src.game.pending_weekly_scene import pending_weekly_scene
+        from src.game.weekly_records import archive_weekly_drafts
+
+        pending = pending_weekly_scene({"scene_versions": staged.scene_versions, "timeline": timeline})
+        if pending is not None and pending.day_index == timeline["day_index"]:
+            archive_weekly_drafts(staged, pending.physical)
 
         # Wealth was removed from the canonical state on main. Ignore legacy
         # option payloads instead of reviving the retired financial ledger.
@@ -291,6 +304,10 @@ class DailyChoiceProcessor:
         # durable write, this field swap publishes the same candidate in memory.
         for field_name in type(state).model_fields:
             setattr(live, field_name, deepcopy(getattr(staged, field_name)))
+        if persist_callback is not None and getattr(live, "_loaded_weekly_slot", None) is not None:
+            # The calendar is durable now. Keep the historical scene marker,
+            # but retire the loader-only authority for the weekly source.
+            live._loaded_weekly_slot = None
         self._set_current_event(promoted_event)
         if self.result_callback:
             self.result_callback(result, live)

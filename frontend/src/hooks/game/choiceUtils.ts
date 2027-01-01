@@ -2,6 +2,7 @@
 
 import { useGameStore } from "@/stores/useGameStore";
 import { gameplay } from "@/lib/api";
+import type { ChoiceSource } from "@/lib/storySource";
 import type { DailyTimeline, EventOption } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { NarrativeTransportState } from "@/components/narrative-loading/NarrativeLoadingState";
@@ -16,7 +17,7 @@ export interface ChoiceErrorContext {
   isRetry: boolean;
   sseSucceeded: boolean;
   baseStoryText?: string;
-  source?: { event_id?: string; revision?: number; save_branch?: string };
+  source?: ChoiceSource;
   signal?: AbortSignal;
   allowSyncFallback?: boolean;
 }
@@ -396,23 +397,18 @@ export async function handleFallbackChoice(
       game_over?: boolean;
     };
 
-    const source = context.source ?? useGameStore.getState().currentEvent;
-    const version = {
-      event_id: source?.event_id, revision: source?.revision, save_branch: context.source?.save_branch,
-    };
+    // This may run after the page refreshed. Never bind an old click to a new version.
+    const source = context.source;
     if (context.customText !== undefined) {
       result = await gameplay.makeCustomChoiceSync(
         gameId,
-        { custom_text: context.customText, ...version },
+        { ...source, custom_text: context.customText },
         context.signal,
       );
     } else if (context.optionIndex !== undefined) {
       result = await gameplay.makeChoiceSync(
         gameId,
-        {
-          option_index: context.optionIndex,
-          ...version,
-        },
+        { ...source, option_index: context.optionIndex },
         context.signal,
       );
     } else {

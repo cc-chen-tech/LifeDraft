@@ -34,6 +34,17 @@ describe('RoundHistoryDrawer', () => {
     jest.clearAllMocks();
   });
 
+  it('keeps undated stories out of the first week', () => {
+    render(<RoundHistoryDrawer {...defaultProps} roundHistory={[
+      { week: -1, round: -1, unlocated: true, event_description: '渡口的灯' },
+      { week: 0, round: 0, event_description: '城外的路' },
+    ]} />);
+    expect(screen.getByText('日期未记录')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '往期故事 1：阅读正文' })).toBeInTheDocument();
+    expect(screen.queryByText('第 0 周')).not.toBeInTheDocument();
+    expect(screen.getByText('第 1 周')).toBeInTheDocument();
+  });
+
   describe('rendering', () => {
     it('renders drawer when open', () => {
       render(<RoundHistoryDrawer {...defaultProps} />);

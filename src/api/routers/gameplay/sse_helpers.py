@@ -865,6 +865,9 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                 draft, transaction = private_generation(
                     game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
                     source_digest=operation.key.source_digest,
+                    checking_publication=(
+                        isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices
+                    ),
                 )
                 if isinstance(operation.key, EventGenerationKey) and (
                     operation.key.restoring_daily_choices or operation.key.resolved_mode == "weekly_choices"
@@ -1165,7 +1168,10 @@ async def _stream_saved_operation(
         now = asyncio.get_running_loop().time()
         if now - last_heartbeat >= HEARTBEAT_INTERVAL:
             last_heartbeat = now
-            yield make_sse_event("status", {"phase": snapshot.phase, "heartbeat": True})
+            # A restart is an edge, not a phase that a keepalive may replay.
+            # Older clients act on "retry" even when the heartbeat flag is set.
+            phase = "processing" if snapshot.phase == "retry" else snapshot.phase
+            yield make_sse_event("status", {"phase": phase, "heartbeat": True})
         await asyncio.sleep(0.1)
 
 
@@ -1173,7 +1179,7 @@ def _daily_choice_snapshot(
     game_loop: Any, game_id: int, event: Any, event_id: Optional[str],
 ) -> tuple[int, Any]:
     from src.database.models import GameState, SessionLocal
-    from src.database.state_repository import snapshot_profile
+    from src.database.state_repository import gameplay_snapshot
     from src.game.round.daily_choice_processor import matches_daily_source
     from src.game.state import PlayerState
 
@@ -1186,24 +1192,48 @@ def _daily_choice_snapshot(
         )
         if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
             raise ValueError("stale_event_revision")
-        saved = snapshot_profile(session, game_id, latest.state_json)
+        saved = gameplay_snapshot(session, game_id, latest.state_json)
     # Never let a queued worker adopt a new branch from an identical saved chapter.
     if saved.get("save_branch") != game_loop.player_state.save_branch:
         raise ValueError("stale_event_revision")
-    day = game_loop.player_state.timeline["day_index"]
+    live = game_loop.player_state
+    source = PlayerState.from_dict(saved)
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(live) or weekly_slot_blocked(source):
+        raise ValueError("stale_event_revision")
+    if not is_daily_timeline(saved):
+        from src.api.services.generation_snapshot import _same_chapter
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
+        # First load can show a complete weekly menu on the calendar without
+        # writing it. Rebuild that exact pending chapter from the selected
+        # source ID. Never synthesize a receipt or pre-save the migration.
+        projected = source.to_dict()
+        marker = pending_weekly_scene(projected)
+        if (
+            event is None or saved.get("day_history") or marker is None
+            or not marker.loaded_from(live, saved) or not _same_chapter(live, source)
+        ):
+            raise ValueError("stale_event_revision")
+        saved = projected
+
+    day = live.timeline["day_index"]
     if event is None or not matches_daily_source(saved, event, day):
         # Reconnects and mismatched sources may only replay a durable receipt.
         # The processor checks its revision and option index before returning it.
         if not any(record.get("event_id") == event_id for record in saved.get("day_history") or []):
             raise ValueError("stale_event_revision")
-    return int(latest.state_id), PlayerState.from_dict(saved)
+    return int(latest.state_id), source
 
 
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int, session: Any = None, reconnect: bool = False,
+    source_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Use the same choice commit boundary for synchronous and SSE requests."""
+    from src.api.services.choice_source import require_choice_receipt, require_choice_source
     from config.feature_flags import get_feature
     from src.database.state_repository import StaleGameState
     from src.services.daily_recommended_prefetch import (
@@ -1230,6 +1260,8 @@ def _settle_daily_choice(
         nonlocal persisted
         if not settling:
             raise ValueError("stale_event_revision")
+        if source_digest is not None:
+            candidate.day_history[-1]["choice_source_digest"] = source_digest
         persisted = get_db().save_game_progress(
             game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
             commit_guard=story_commit_owner(game_loop, session, game_id),
@@ -1246,6 +1278,11 @@ def _settle_daily_choice(
             not reconnect and event is not None and (event.event_id, event.revision) == (event_id, revision)
         )
         source_id, source = _daily_choice_snapshot(game_loop, game_id, event if settling else None, event_id)
+        prior = next((row for row in reversed(source.day_history) if row.get("event_id") == event_id), None)
+        if prior is not None:
+            require_choice_receipt(game_id, prior, source.save_branch, source_digest, daily=True)
+        elif settling and event is not None:
+            require_choice_source(game_id, event, source.save_branch, source_digest)
         require_owner()
         if settling:
             game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
@@ -1281,6 +1318,7 @@ async def stream_choice(
     event_id: Optional[str] = None,
     revision: Optional[int] = None,
     weekly_request: Optional[WeeklyChoice] = None,
+    source_digest: Optional[str] = None,
     source_branch: Optional[str] = None,
 ):
     """Stream progress while the worker runs, then deliver only a verified saved choice."""
@@ -1297,6 +1335,7 @@ async def stream_choice(
             option_index=None if is_custom else option_index,
             custom_text=custom_text if is_custom else None,
             event_id=event_id, revision=revision, reconnect=last_event_id is not None,
+            source_digest=source_digest,
         )
     wait = SubscriberWait(game_loop, "sse", weekly_request.entry) if weekly_request else None
     closed = [False]
@@ -1323,13 +1362,20 @@ async def stream_choice(
             else:
                 result_holder[0] = _settle_daily_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
-                    session=session, reconnect=last_event_id is not None,
+                    session=session, reconnect=last_event_id is not None, source_digest=source_digest,
                 )
-        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
-            if source_branch is None:
-                discard_rewound_session(session, game_loop)
-            logger.warning(f"[stream_choice] Data error in run(): {e}")
+        except (SQLAlchemyError, StoryDeliveryUnavailable) as e:
+            # The first menu read may fail even if the final branch read
+            # succeeds. Carry the exception to the same public handler.
             error_holder[0] = e
+        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
+            if isinstance(e, EventGenerationConflict) or e.args == ("stale_event_revision",):
+                error_holder[0] = EventGenerationConflict(str(e))
+            else:
+                if source_branch is None:
+                    discard_rewound_session(session, game_loop)
+                logger.warning("[stream_choice] Data error in run type=%s", type(e).__name__)
+                error_holder[0] = e
         except Exception as e:
             logger.exception(f"[stream_choice] Unexpected error in run(): {e}")
             error_holder[0] = e
@@ -1388,10 +1434,13 @@ async def stream_choice(
                 if saved != result:
                     raise EventGenerationConflict(STALE)
 
-        if error_holder[0] is not None:
+        error = error_holder[0]
+        if isinstance(error, (SQLAlchemyError, StoryDeliveryUnavailable, EventGenerationConflict)):
+            raise error
+        if error is not None:
             if wait is not None:
                 wait.finish(outcome="timeout" if timed_out else "failed")
-            yield make_sse_event("error", {"error": str(error_holder[0])})
+            yield make_sse_event("error", {"error": str(error)})
             return
         if result is None:
             if wait is not None:
@@ -1413,7 +1462,7 @@ async def stream_choice(
             await asyncio.to_thread(discard_rewound_session, session, game_loop)
         if wait is not None:
             wait.finish(outcome="failed")
-        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION", "status": 409})
         return
     except (SQLAlchemyError, StoryDeliveryUnavailable) as exc:
         if wait is not None:
@@ -1633,6 +1682,10 @@ def _get_or_start_daily_operation(
         pending_daily_choices, read_daily_story, resolve_daily_generation_intent, versioned_daily_story,
     )
 
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(game_loop.player_state, checking_publication=requested_intent == "ensure_current"):
+        raise EventGenerationConflict(STALE)
     current_event = getattr(game_loop, "current_event", None)
     resolution = resolve_daily_generation_intent(requested_intent, current_event)
     key = _build_daily_operation_key(game_id, game_loop, resolution)
@@ -1754,6 +1807,10 @@ def get_or_start_regeneration(
             game_loop, game_id, session, last_event_id,
             regeneration_digest=regeneration_digest, source_digest=source_digest,
         )
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(game_loop.player_state):
+        raise EventGenerationConflict(STALE)
     current = game_loop.current_event
     key = EventGenerationKey(
         game_id=game_id, week=int(game_loop.player_state.week),
@@ -1855,16 +1912,15 @@ def regenerate_weekly_event(
             game_loop.current_event = None
             state.last_round_full_story = ""
             state.current_event_data = None
-            state.round_history = [
-                entry for entry in state.round_history
-                if (entry.get("week"), entry.get("round")) != (state.week, state.current_round)
-            ]
-            # Bypass the options cache without disturbing the original on failure.
-            # Keep the streaming provider path, but withhold its candidate chunks until commit.
-            event = game_loop.generate_round_event(
-                stream_callback=(lambda _chunk: None) if status_callback is not None else None,
-                status_callback=status_callback,
-            )
+            from src.game.weekly_records import weekly_replacement_history
+
+            # Bypass the old options cache. Hold streamed text until the
+            # draft is committed and its source history has been restored.
+            with weekly_replacement_history(state):
+                event = game_loop.generate_round_event(
+                    stream_callback=(lambda _chunk: None) if status_callback is not None else None,
+                    status_callback=status_callback,
+                )
             if not event or not event.options:
                 raise ValueError("Failed to generate valid event with options")
             if previous_event is not None:

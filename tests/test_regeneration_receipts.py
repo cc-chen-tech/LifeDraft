@@ -19,6 +19,7 @@ from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
 from tests.story_commit_fixture import GENERATION, OPTIONS, ORIGINAL, PROSE
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_snapshot_fixture import append_conflicting_weekly_snapshot
 from tests.test_generation_snapshot_contract import client, snapshots
 from tests.test_generation_snapshot_contract import db_engine  # noqa: F401
 from tests.test_story_commit_boundaries import refuse_write
@@ -102,7 +103,7 @@ def provider(monkeypatch, request):
 
 
 @contextmanager
-def game_session(daily, *, current=True, language="zh", first_day=False):
+def game_session(daily, *, current=True, language="zh", first_day=False, revision=3):
     user, game = _create_owned_fixture(language=language, constraint_level="expert")
     name = "于谦" if language == "zh" else "Mara"
     state = PlayerState(
@@ -127,7 +128,7 @@ def game_session(daily, *, current=True, language="zh", first_day=False):
             event_description=ORIGINAL if language == "zh" else EN_ORIGINAL,
             options=OPTIONS if language == "zh" else EN_OPTIONS,
             event_id="tower",
-            revision=3,
+            revision=revision,
             story_date="1421-04-11" if daily else "",
         ).model_dump()
     assert get_game_db().save_game_progress(game, state)
@@ -287,7 +288,10 @@ async def test_receipt_is_owned_and_compares_the_branch_and_options_not_only_the
             reload_session()
             stale(await regenerate(api, game, op))
             old.current_event_data["options"][0]["text"] = "不同的行动"
-            assert get_game_db().save_game_progress(game, old)
+            if daily:
+                assert get_game_db().save_game_progress(game, old)
+            else:
+                append_conflicting_weekly_snapshot(game, old)
             reload_session()
             stale(await regenerate(api, game, op, stream=False))
             assert len(requests) == 3
@@ -468,7 +472,10 @@ async def test_rewound_branch_reusing_the_same_event_and_revision_cannot_revive_
                 stale(await regenerate(api, game, old))
                 assert snapshots(game) == before and len(requests) == 3
                 # Simulate a later explicit save on the selected older branch.
-                assert database.save_game_progress(game, loaded.player_state)
+                if daily:
+                    assert database.save_game_progress(game, loaded.player_state)
+                else:
+                    append_conflicting_weekly_snapshot(game, loaded.player_state)
             finally:
                 loaded.shutdown()
             reload_session()
@@ -790,7 +797,10 @@ async def test_source_covers_the_saved_content_even_without_an_operation_id(prov
             variant.current_event_data["event_description"] += "\r\n一封新的信送到了。"
         else:
             variant.current_event_data["options"].reverse()
-        assert get_game_db().save_game_progress(game, variant)
+        if daily:
+            assert get_game_db().save_game_progress(game, variant)
+        else:
+            append_conflicting_weekly_snapshot(game, variant)
         reload_session()
         before = snapshots(game)
         async with client(user) as api:

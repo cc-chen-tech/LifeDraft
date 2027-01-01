@@ -78,7 +78,10 @@ describe("useChoiceHandler run isolation", () => {
   describe("daily settlement", () => {
     const version = { event_id: "day:0", revision: 3, story_date: "2026-08-13" };
     const choice = "去菜场找顾师傅";
-    const day = { ...version, day_index: 0, choice_option_index: 1, choice, transition_text: "日历翻到明天。" };
+    const day = {
+      ...version, day_index: 0, choice_option_index: 1, choice, transition_text: "日历翻到明天。",
+      event_description: "开场", options: [{ text: "看房", effects: {} }, { text: choice, effects: {} }],
+    };
     const next = { version: 2, day_index: 1, current_date: "2026-08-14" };
     const settlement = jest.fn();
     const generate = jest.fn();
@@ -158,7 +161,7 @@ describe("useChoiceHandler run isolation", () => {
       } as never);
       await disconnect({
         timeline: { version: 2, day_index: 672, current_date: "2027-11-04", game_over: true },
-        day_history: [{ ...day, ...last, day_index: 671 }],
+        day_history: [{ ...day, ...last, day_index: 671, event_description: "最后一天" }],
       });
       expect(setters.setGameOver).toHaveBeenCalledWith(true);
       expect(setters.setPhase).toHaveBeenLastCalledWith("ending");

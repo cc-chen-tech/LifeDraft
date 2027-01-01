@@ -62,7 +62,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
-from src.ai.prose_length import draft_correction
+from src.ai.prose_length import draft_correction, notify_prose_retry
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
 from src.ai.story_exceptions import (
@@ -77,7 +77,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
-from src.game.daily_timeline import is_first_daily_day
+from src.game.daily_timeline import is_first_daily_day, legacy_position_day_index, weekly_slot
 from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
@@ -245,6 +245,58 @@ def _daily_retry_guidance(failure: Dict[str, Any], language: str) -> str:
         hints.append("依据当天日期安排时间和天气，不根据游戏周数推断季节。" if zh else
                      "Base the weather on the story date, never the elapsed game week.")
     return "\n" + "\n".join(hints)
+
+
+def _legacy_replay_prose(
+    state: Dict[str, Any], timeline: Dict[str, Any], days: list[Dict[str, Any]],
+) -> list[str]:
+    """Retain settled decision-only originals without reviving a stale branch."""
+    from src.game.weekly_records import weekly_action_recorded
+    from src.services.life_history import weekly_originals
+
+    records = state.get("decision_history")
+    if not records and not state.get("round_history"):
+        # Some old saves only retained the story and its chosen continuation.
+        records = state.get("_weekly_replay_sources") or state.get("story_history")
+    if not isinstance(records, list) or not records:
+        return []
+    history = state.get("day_history") or []
+    if history and not days:
+        return []
+    before = 1
+    if not is_first_daily_day(timeline):
+        cursor = weekly_slot(state.get("week"), state.get("current_round"))
+        if cursor is None or min(cursor) < 0:
+            return []
+        before = legacy_position_day_index(*cursor)
+        # Weekly coordinates freeze at migration. On the next reload the
+        # earliest accepted native chapter still identifies that boundary.
+        boundary = next(
+            (d["day_index"] for d in days if "legacy_week" not in d), timeline.get("day_index"),
+        )
+        if type(boundary) is not int or boundary != before:
+            return []
+    # The calendar wins even if its corresponding draft was later withdrawn.
+    occupied = {d["day_index"] for d in history if isinstance(d, dict) and type(d.get("day_index")) is int}
+    prior = []
+    for row in records:
+        if not isinstance(row, dict) or row.get("status", "committed") != "committed":
+            continue
+        week, turn = row.get("week", 0), row.get("round", 0)
+        if isinstance(week, bool) or isinstance(turn, bool):
+            continue
+        slot = weekly_slot(week, turn)
+        if slot is None or min(slot) < 0 or not weekly_action_recorded(row):
+            continue
+        index = legacy_position_day_index(*slot)
+        if index < before and index not in occupied:
+            body, ending, _ = weekly_originals(row)
+            text = body or row.get("full_story") or row.get("event")
+            if isinstance(text, str) and text.strip():
+                prior.append(text)
+                if ending and body:
+                    prior.append(text + "\n" + ending)
+    return prior
 
 
 class _EmptyStoryProviderOutput(ValueError):
@@ -460,15 +512,13 @@ class StoryGenerator:
         """Collect only persisted story prose, not summaries or pending stream chunks."""
         timeline = player_state.get("timeline")
         if isinstance(timeline, dict) and timeline.get("version") == 2 and get_feature("daily_choice_payoff"):
-            if not is_first_daily_day(timeline) or player_state.get("day_history"):
-                return [
-                    item["event"] for item in recent_decisions(player_state)
-                    if isinstance(item.get("event"), str) and item["event"]
-                ]
-            # Keep migrated prose for replay detection only. A restart with
-            # discarded days must not fall through to those decisions.
-            player_state = {"decision_history": player_state.get("decision_history")}
-            last_round_full_story = ""
+            days = daily_records(player_state)
+            accepted = _legacy_replay_prose(player_state, timeline, days)
+            accepted.extend(
+                day["event_description"] for day in days[-30:]
+                if isinstance(day.get("event_description"), str) and day["event_description"]
+            )
+            return accepted[-30:]
         stories: list[str] = []
         if last_round_full_story:
             stories.append(last_round_full_story)
@@ -904,8 +954,15 @@ class StoryGenerator:
         # ★ 动态提取历史故事中的高频重复短语，生成禁用列表
         decision_history = recent_decisions(player_state)
         if daily_mode and get_feature("daily_choice_payoff"):
-            # Fallback menus share the action history used by the primary writer.
-            player_state = {**player_state, "decision_history": decision_history}
+            from src.game.daily_writing_history import project_weekly_days
+
+            # Recover mirrored weekly choices before replacing the action log
+            # used by the writer and fallback menus. Keep the stored day intact.
+            player_state = {
+                **player_state,
+                "day_history": project_weekly_days(player_state.get("day_history") or [], player_state),
+                "decision_history": decision_history,
+            }
             last_event_concluded, last_round_full_story = True, ""
             pending_storylines = writing_threads(player_state, pending_storylines)
         overused_phrases = extract_overused_phrases(decision_history, language=language)
@@ -1205,6 +1262,10 @@ class StoryGenerator:
                 raise GenerationBudgetError(
                     f"prose call allowance exhausted ({provider_requests_used}/{max_story_requests})"
                 )
+            # A continuation or transport retry may have consumed the final
+            # physical call. A new subscriber generation starts only after
+            # both the draft limit and the shared provider budget allow it.
+            generation_tracker.assert_available("prose")
             provider_requests_used += 1
             if status_callback:
                 status_callback(
@@ -1756,9 +1817,6 @@ class StoryGenerator:
                             if initial_shape_issues else ""
                         ),
                     )
-                    if status_callback:
-                        status_callback("retry")
-
                     story_text = _call_candidate_story(
                         kind="repair",
                         language=language,
@@ -1868,8 +1926,6 @@ class StoryGenerator:
                     and provider_requests_used < max_story_requests
                 ):
                     logger.warning("Story shape validation failed count=%d", len(hard_shape_issues))
-                    if status_callback:
-                        status_callback("retry")
                     instruction = _build_shape_retry_instruction(hard_shape_issues, draft=story_text)
                     repair_prompt = attempt_prompt + instruction
                     if "story_too_long" in hard_shape_issues and narrative_budget is not None:
@@ -1946,8 +2002,6 @@ class StoryGenerator:
                     logger.warning(
                         "Round story repeats committed story; requesting one rewrite"
                     )
-                    if status_callback:
-                        status_callback("retry")
                     repeat_instruction = (
                         "\n\n【重复正文修正 - 必须重写】\n"
                         "上一版与已提交轮次重复。请围绕当前日期、未解决事项和玩家状态写出一个"
@@ -2025,6 +2079,7 @@ class StoryGenerator:
                         narrative_budget=narrative_budget,
                         generation_tracker=generation_tracker,
                         story_call=_call_consistency_repair,
+                        announce_retry=False,
                         validation_observer=_record_consistency_check,
                         safety_stops=safety_stops,
                     )
@@ -2153,8 +2208,6 @@ class StoryGenerator:
                         emit_diagnostic("story_retry", phase="harness", outcome="retrying",
                                         game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                         attempt=provider_requests_used, max_attempts=max_story_requests)
-                        if status_callback:
-                            status_callback("retry")
                         logger.info(
                             "Round event harness retry requested on attempt %d",
                             attempt + 1,
@@ -2766,6 +2819,7 @@ class StoryGenerator:
         shadow_entry: str = "round",
         edit_source: str = "",
         safety_stops: Optional[SafetyStops] = None,
+        announce_retry: bool = True,
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2897,17 +2951,6 @@ class StoryGenerator:
                     + "Preserve valid content, fix the listed consistency issues, and return the full story."
                 )
 
-            # ★ 先发送状态提示，让前端显示"正在优化故事"
-            if status_callback:
-                logger.info("★ 发送 retrying 状态提示")
-                status_callback("retrying")
-
-            # ★ 发送特殊的 retry 事件让前端清空故事（通过 status 回调）
-            # 不再使用 stream_callback 发送 RETRY 标记，避免干扰故事流
-            if status_callback:
-                logger.info("★ 发送 retry 事件让前端清空故事")
-                status_callback("retry")  # 前端会识别这个状态并清空故事
-
             # ★ 诊断日志：确认 stream_callback 状态
             if stream_callback is None:
                 logger.warning(
@@ -2921,6 +2964,10 @@ class StoryGenerator:
                 f"Consistency retry with temperature=0.7 (conservative), stream_callback={stream_callback is not None}"
             )
 
+            # Round generation publishes one numbered retry when the next
+            # candidate starts. Independent rewrites own their progress.
+            if announce_retry:
+                notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
             retry_story = (story_call or self._call_required_round_story)(
                 language=language,
                 generation_tracker=generation_tracker,
@@ -3080,6 +3127,7 @@ class StoryGenerator:
                 week=player_state.get("week", 0),
                 current_round=player_state.get("current_round", 0),
                 age=player_state.get("age"),
+                saved_player_name=player_state.get("player_name"),
                 player_name=resolve_protagonist_name(
                     player_state, character_settings, None
                 )
@@ -3097,6 +3145,10 @@ class StoryGenerator:
             )
             timeline = player_state.get("timeline")
             if isinstance(timeline, dict) and timeline.get("version") == 2:
+                if get_feature("daily_choice_payoff"):
+                    state_obj.round_history = player_state.get("round_history", [])
+                    state_obj.story_history = player_state.get("story_history", [])
+                    state_obj.decision_history = player_state.get("decision_history", [])
                 from src.game.world_constraint_freshness import (
                     build_validation_world_model,
                 )

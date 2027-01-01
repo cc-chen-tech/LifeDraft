@@ -36,7 +36,7 @@ def unsupported_yesterday_dialogue(story: str, state: dict[str, Any]) -> bool:
     """
     history = state.get("day_history")
     if get_feature("daily_choice_payoff") and isinstance(history, list):
-        history = writing_days(state["timeline"], history)
+        history = writing_days(state["timeline"], history, state)
         if len(history) > 1 and history[-1]["day_index"] == history[-2]["day_index"]:
             # Anonymous imports can have multiple scenes. Silence in one
             # of them cannot disprove an exchange elsewhere on the same day.

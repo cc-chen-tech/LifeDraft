@@ -226,3 +226,34 @@ def trait_summary(value: object) -> str:
     """Prefer a full description and support personality-only profiles."""
     fields = trait_fields(value)
     return fields.get("traits_description") or fields.get("personality", "")
+
+
+def _personality_items(value: object) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    return [text for item in items if isinstance(item, str) and (text := _trait_text(item))]
+
+
+def protagonist_personality(settings: dict) -> list[str]:
+    """Use explicit personality traits only. A cleared current field wins over an old card."""
+    current = settings.get("traits")
+    if isinstance(current, dict):
+        # An interests-only PATCH does not replace the person's temperament.
+        if "personality" in current:
+            return _personality_items(current["personality"])
+    elif "traits" in settings:
+        return _personality_items(current)
+    legacy = settings.get("personality")
+    # A top-level selector such as "default" is not a description.
+    return _personality_items(legacy.get("traits")) if isinstance(legacy, dict) else []
+
+
+def companion_personalities(settings: dict) -> list[tuple[str, list[str]]]:
+    """Keep named people eligible for a profile even when no traits were provided."""
+    from src.game.relationship_authority import normalize_relationships_settings
+
+    people = normalize_relationships_settings(settings.get("relationships"))["key_people"]
+    return [
+        (name, _personality_items(person.get("personality")))
+        for person in people
+        if isinstance(person, dict) and isinstance(name := person.get("name"), str) and name.strip()
+    ]

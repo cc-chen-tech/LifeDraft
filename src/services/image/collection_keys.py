@@ -9,7 +9,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import InstrumentedAttribute, Query, Session, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
-from src.database.collection_snapshot import CardVisibility, branch_visibility
+from src.database.collection_snapshot import CardVisibility, branch_visibility, card_key
 from src.database.models import (CollectionImageJob, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitSelection)
 
@@ -115,6 +115,26 @@ def locked_card_rows(db: Session, rows: Query[Image]) -> Iterator[tuple[Image, O
     """Lock by ID. Only decoded media may authorize file cleanup or reactivation."""
     for row in card_query(db, rows).with_for_update():
         yield row[0], card_identity(db, row)
+
+
+_LEGACY_CARD = "_legacy_character_card"
+
+
+def _role_proof(role: str, image: Image) -> list[str]:
+    from src.services.image.ownership import StoredImage
+
+    return [role, card_key(role, str(image.entity_name)), StoredImage.capture(image).fingerprint()]
+
+
+def _observed_role(image: Image) -> Optional[str]:
+    """A previous winner can rule out a different role, never confer read access."""
+    if not isinstance(image.metadata_json, dict):
+        return None
+    proof = image.metadata_json.get(_LEGACY_CARD)
+    if isinstance(proof, list) and len(proof) == 3 and proof[0] in ("player", "character"):
+        if proof == _role_proof(proof[0], image):
+            return str(proof[0])
+    return None
 
 
 def visible_card_images(
@@ -260,6 +280,11 @@ def visible_card_images(
             **values, image_id=image.image_id, game_id=image.game_id, image_type=image.image_type,
             is_primary=image.is_primary, metadata_json=metadata, is_active=True,
         )
+        if kind == "character" and not (is_main or is_npc or image.chosen or candidate):
+            previous_role = _observed_role(snapshot)
+            if previous_role and previous_role != card:
+                seen.discard((kind, name))
+                continue
         if scope is not None and not scope.permits(card, snapshot):
             # An older selection stays intact on disk but cannot shadow the new card.
             seen.discard((kind, name))
@@ -297,7 +322,9 @@ def active_named_image(db: Session, game_id: int, kind: str, name: str) -> Optio
     return query.order_by(Image.version.desc()).first()
 
 
-def collection_cards(payload: dict[str, Any]) -> dict[str, set[str]]:
+def collection_cards(
+    payload: dict[str, Any], *, include_shadowed: bool = False,
+) -> dict[str, set[str]]:
     """Use the same exact names as collection cards, including legacy cast lists."""
     def mapping(value: object) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
@@ -321,7 +348,8 @@ def collection_cards(payload: dict[str, Any]) -> dict[str, set[str]]:
     player = payload.get("player_name") or settings.get("player_name")
     cards["player"] = set()
     if isinstance(player, str) and player:
-        cards["character"].discard(player)
+        if not include_shadowed:
+            cards["character"].discard(player)
         cards["player"] = {player}
     return cards
 
@@ -331,7 +359,9 @@ def origin_image_scope(previous: Optional[dict[str, Any]]) -> ColumnElement[bool
     primary = and_(Image.image_type == "character", Image.entity_key == "player_main")
     if previous is None:
         return primary
-    cards = collection_cards(previous)
+    # An era change also retires the old art of a real companion who
+    # temporarily shares the player's name. A rename alone does not.
+    cards = collection_cards(previous, include_shadowed=True)
     return or_(
         primary,
         and_(image_role("character"), Image.entity_name.in_(cards["character"])),
@@ -342,6 +372,121 @@ def origin_image_scope(previous: Optional[dict[str, Any]]) -> ColumnElement[bool
         and_(image_role("item"), Image.entity_name.in_(cards["item"])),
         and_(image_role("landmark"), Image.entity_name.in_(cards["landmark"])),
     )
+
+
+def _editable_cast_rows(
+    db: Session, game_id: int, names: set[str],
+) -> Iterator[tuple[Image, Image]]:
+    """Match character cards without touching portraits or candidate batches."""
+    selected = select(PortraitSelection.image_id).where(
+        PortraitSelection.game_id == game_id, PortraitSelection.image_id.isnot(None),
+    )
+    rows = db.query(Image).filter(
+        Image.game_id == game_id, Image.is_active.is_(True), image_role("character"),
+        Image.entity_name.in_(names),
+        or_(Image.entity_key.is_(None), Image.entity_key != "player_main"),
+        Image.image_id.notin_(ready_candidate_ids(game_id)), Image.image_id.notin_(selected),
+    )
+    for row, card in locked_card_rows(db, rows):
+        if card is None or (isinstance(card.metadata_json, dict) and card.metadata_json.get("batch_id") is not None):
+            continue
+        yield row, card
+
+
+def _remember_legacy_roles(
+    db: Session, game_id: int, before: dict[str, Any], new_player: set[str],
+) -> None:
+    """Pin only exact old card identities before the name changes meaning."""
+    from src.database.collection_snapshot import decode_collection_images, encoded_collection_images
+    from src.database.models import GameState
+    from src.services.image.ownership import StoredImage
+
+    cards = collection_cards(before)
+    old_player = next(iter(cards["player"]), "")
+    if not old_player:
+        return
+    at_risk = {"player": {old_player}, "character": cards["character"] & new_player}
+
+    def identity(image: Image) -> tuple[int, str, str]:
+        asset = StoredImage.capture(image)
+        return asset.image_id, str(image.entity_name), asset.fingerprint()
+
+    # First in a set does not mean player. The generic key written on a
+    # redraw is just as ambiguous as a missing key.
+    pending = {
+        identity(card): (row, card)
+        for row, card in _editable_cast_rows(db, game_id, at_risk["character"] | at_risk["player"])
+        if not str(card.entity_key).startswith("npc_") and not _observed_role(card)
+    }
+    if not pending:
+        return
+    winners = {
+        identity(image): role for role, _, image in visible_card_images(
+            db, game_id, player_name=old_player, image_type="character",
+            snapshot_cards=at_risk, branch=before.get("save_branch"),
+        )
+    }
+    # An older row can surface after the winner is hidden or withdrawn.
+    # Consult historical manifests only for those remaining ambiguous rows.
+    history: dict[tuple[int, str, str], set[str]] = {key: set() for key in pending if key not in winners}
+    if history:
+        snapshots = db.query(encoded_collection_images(db)).filter(
+            GameState.game_id == game_id, GameState.collection_images.isnot(None),
+        )
+        for (raw,) in snapshots.yield_per(128):
+            for ref in decode_collection_images(raw) or ():
+                key = (ref.image_id, ref.name, ref.fingerprint)
+                if key in history and ref.kind in ("player", "character"):
+                    history[key].add(ref.kind)
+        winners.update({key: next(iter(kinds)) for key, kinds in history.items() if len(kinds) == 1})
+
+    edits = []
+    for key, (row, card) in pending.items():
+        if key in winners:
+            proof = _role_proof(winners[key], card)
+            setattr(row, "metadata_json", {**(card.metadata_json or {}), _LEGACY_CARD: proof})
+            edits.append(row)
+    if edits:
+        db.flush(edits)
+
+
+def retire_removed_cast(
+    db: Session, game_id: int, before: dict[str, Any], after: dict[str, Any],
+) -> None:
+    """A dropped pre-play relationship must not donate its portrait to a namesake."""
+    from src.game.story_origin import is_unplayed_profile
+    from src.services.image.collection_retirement import retire_card_rows
+
+    if not is_unplayed_profile(before):
+        return
+    # A rename can temporarily hide an NPC. Compare actual memberships,
+    # including family and independent cards, even while the player has that
+    # name. Only settings-derived names are eligible for retirement here.
+    declared = collection_cards({**before, "characters": {}}, include_shadowed=True)
+    remaining = collection_cards(after, include_shadowed=True)
+    if declared["player"] != remaining["player"]:
+        _remember_legacy_roles(db, game_id, before, remaining["player"])
+    removed = declared["character"] - remaining["character"]
+    if not removed:
+        return
+
+    # Match the reader's NPC scope. Name alone never owns a portrait, a
+    # candidate slot, or a prop. Keep files needed by older snapshots intact.
+    db.query(CollectionImageJob).filter(
+        CollectionImageJob.game_id == game_id, CollectionImageJob.entity_type == "character",
+        CollectionImageJob.name.in_(removed), CollectionImageJob.active_key.isnot(None),
+    ).update({"active_key": None, "status": "cancelled"}, synchronize_session=False)
+    heroes = declared["player"] | remaining["player"]
+
+    def removed_card_rows() -> Iterator[tuple[Image, Image]]:
+        for row, card in _editable_cast_rows(db, game_id, removed):
+            if not str(card.entity_key).startswith("npc_"):
+                role = _observed_role(card)
+                if role == "player" or (card.entity_name in heroes and role != "character"):
+                    continue
+            yield row, card
+
+    retire_card_rows(db, game_id, removed_card_rows())
 
 
 def cancel_named_image_jobs(db: Session, game_id: int, kind: str, name: str) -> None:

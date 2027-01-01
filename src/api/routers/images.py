@@ -43,7 +43,7 @@ from src.database.models import PortraitCandidateBatch
 from src.database.models import Game
 from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
-from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
+from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene, weekly_scene_slot
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.services.image.reference_source import PublishedImageReadError, read_published_bytes
 from src.services.image.scene_references import Selection as SceneReferenceSelection
@@ -200,6 +200,11 @@ class _SceneReadView:
         self.first_load = self.active_pending is not None and self.active_pending.loaded_from(
             state, self.saved
         )
+        # Only a verified projection of this pending event can supply omitted zeroes.
+        # Leave unrelated partial archives and the stored JSON untouched.
+        self.weekly_defaults = self.first_load and (
+            "week" not in self.saved or "current_round" not in self.saved
+        )
         if self.first_load:
             self.pending = self.active_pending
 
@@ -216,8 +221,14 @@ class _SceneReadView:
             story_date, day_index = self.pending.story_date, self.pending.day_index
         return dict(week=week, round_number=number, story_date=story_date, day_index=day_index)
 
+    def is_default_slot(self, week: int, number: int) -> bool:
+        return self.weekly_defaults and self.pending is not None and self.pending.physical == (week, number)
+
     def source(self, week: int, number: int) -> Optional[SceneSource]:
-        saved = scene_source(self.saved, week, number, self.history)
+        raw = self.saved
+        if self.is_default_slot(week, number):
+            raw = {"week": 0, "current_round": 0, **raw}
+        saved = scene_source(raw, week, number, self.history)
         if self.active is not None:
             active = scene_source(self.active, week, number, self.active_history)
             if self.active_pending and (week, number) == self.active_pending.physical:
@@ -1504,10 +1515,12 @@ async def get_round_scene_image(
         # choice has advanced the counter and cleared current_event_data.
         slot: Optional[tuple[Any, Any]]
         if current_event_data:
-            slot = (game_state.get("week"), game_state.get("current_round"))
+            slot = weekly_scene_slot(game_state.get("week"), game_state.get("current_round"))
+            if view.is_default_slot(week, round_number):
+                slot = (week, round_number)
         else:
             previous = (game_state.get("round_history") or [{}])[-1]
-            slot = (previous.get("week"), previous.get("round")) if isinstance(previous, dict) else None
+            slot = weekly_scene_slot(previous.get("week"), previous.get("round")) if isinstance(previous, dict) else None
         if slot != (week, round_number):
             raise HTTPException(status_code=404, detail="该轮次暂无场景插画")
         story_text = source.text_for(event_stage)
@@ -1646,7 +1659,14 @@ async def get_all_round_scene_images(
 def _scene_guard(db: Session, game_id: int, user_id: int) -> SceneSourceGuard:
     """Re-read the owner session on each check. Loading a save replaces the loop."""
     def check(week: int, number: int, expected: SceneSource) -> SceneSource:
-        visible = _SceneReadView(db, game_id, user_id).read_source(week, number)
+        view = _SceneReadView(db, game_id, user_id)
+        visible = view.read_source(week, number)
+        if view.is_default_slot(week, number):
+            # The service saw the same partial snapshot without the verified load.
+            # Recheck it before comparing the projected source on both sides of rendering.
+            if expected != scene_source(view.saved, week, number, view.history):
+                raise SceneVersionConflict()
+            expected = view.source(week, number) or expected
         if visible is None or (visible != expected and not visible.migrated_from(expected)):
             raise SceneVersionConflict()
         return visible

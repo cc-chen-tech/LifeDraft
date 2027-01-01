@@ -441,6 +441,58 @@ class ContinuityLedger:
     def from_state(cls, state: Mapping[str, Any]) -> "ContinuityLedger":
         return cls.from_player_state(state)
 
+    def project_current_player(self, player_state: Any) -> bool:
+        """Project only who is the player. Never drop a person or their recorded facts."""
+        from src.game.profile_name import looks_like_generated_session_name
+
+        saved = _value(player_state, "player_name", "")
+        current = saved.strip() if isinstance(saved, str) else ""
+        # A prompt may resolve a display label or a character mentioned in
+        # prose. Neither is evidence that a saved protagonist has changed.
+        source = _value(player_state, "saved_player_name", current)
+        if not current or current != source or looks_like_generated_session_name(current):
+            return False
+        previous = [
+            name for name, row in self.immutable_identities.items()
+            if name != current and isinstance(row, dict)
+            and row.get("canonical_name") == name
+            and isinstance(row.get("relationships"), list)
+            and "主角" in row["relationships"]
+        ]
+        if not previous:
+            return False
+
+        # A cold legacy snapshot may have filled player_name from the
+        # original save. Both the saved field and the prompt must agree.
+        from config.prompts.story_prompts import resolve_protagonist_name
+
+        settings = _value(player_state, "character_settings", None)
+        if not isinstance(settings, dict) or resolve_protagonist_name(
+            {"player_name": current}, settings, None
+        ) != current:
+            return False
+
+        # The stored row can combine two people. Compare only structured
+        # origins and roles, never infer identity from the story text.
+        profile = ContinuityLedger()
+        profile.seed_authoritative_identities(player_state)
+        changed = False
+        for name in previous:
+            row = self.immutable_identities[name]
+            player = row.get("source") == {"kind": "character_settings", "path": "player_state"}
+            declared = profile.immutable_identities.get(name)
+            if declared and "主角" in declared["relationships"]:
+                continue
+            if not player and (not declared or declared["source"] != row.get("source")):
+                continue
+            # Other facts can be shared with a namesake, even a single
+            # occupation. Only the player label and its age belong to this edit.
+            row["relationships"] = [item for item in row["relationships"] if item != "主角"]
+            if player:
+                row["age_baseline"] = None
+            changed = True
+        return changed
+
     def seed_authoritative_identities(self, player_state: Any) -> None:
         settings = _value(player_state, "character_settings", {}) or {}
         if not isinstance(settings, Mapping):
@@ -459,7 +511,7 @@ class ContinuityLedger:
                 roles=[role] if role else [],
                 relationships=["主角"],
                 description=employer,
-                age_baseline=_int_or_none(_value(player_state, "age", None)),
+                age_baseline=_opening_age(settings, player_state),
                 life_status="alive",
                 source_path="player_state",
             )
@@ -511,6 +563,26 @@ class ContinuityLedger:
     ) -> set[str]:
         """Bind the validation copy to the accepted branch, including migrated rounds."""
         from src.ai.prompt_sanitizer import saved_story_ending
+        from src.game.daily_timeline import weekly_slot
+
+        def weekly_id(record: Mapping[str, Any]) -> str:
+            week, turn = record.get("legacy_week"), record.get("legacy_round")
+            if week is None or turn is None or isinstance(week, bool) or isinstance(turn, bool):
+                return ""
+            slot = weekly_slot(week, turn)
+            return f"w{slot[0]}-r{slot[1]}" if slot is not None and min(slot) >= 0 else ""
+
+        # Facts have no revision. A withdrawn sibling or a reused weekly
+        # position still makes the source ambiguous after the timeline rolls off.
+        sources: set[str] = set()
+        hidden: set[str] = set()
+        for record in history or days:
+            if not isinstance(record, Mapping):
+                continue
+            for key in {_text(record.get("event_id")), weekly_id(record)} - {""}:
+                if key in sources:
+                    hidden.add(key)
+                sources.add(key)
 
         committed = {
             _text(row.get("event_id")): row
@@ -518,10 +590,16 @@ class ContinuityLedger:
             if row.get("status", "committed") == "committed" and row.get("event_id")
         }
         visible = []
+        accepted = {_text(day.get("event_id")) for day in days}
         for day in days:
             event_id = _text(day.get("event_id"))
             if "legacy_week" in day and "legacy_round" in day:
-                event_id = f"w{day['legacy_week']}-r{day['legacy_round']}"
+                event_id = weekly_id(day)
+                if event_id and day.get("_weekly_slot_reused"):
+                    hidden.add(event_id)
+                if not event_id or event_id in hidden:
+                    continue
+                accepted.add(event_id)
             entry = committed.get(event_id)
             if not entry:
                 continue
@@ -543,20 +621,10 @@ class ContinuityLedger:
                     choice=day["choice"],
                 )
             )
-        hidden = {
+        hidden.update({
             _text(row.get("event_id")) for row in self.timeline if _text(row.get("event_id"))
-        } - {_text(row.get("event_id")) for row in visible}
-        # Facts in this ledger have no revision number. Even when a fresh
-        # timeline entry reuses the old event ID, its old effects are not proof.
-        sources = set()
-        for record in history:
-            if not isinstance(record, Mapping):
-                continue
-            key = _text(record.get("event_id"))
-            if key and key in sources:
-                hidden.add(key)
-            sources.add(key)
-        hidden.update(sources - {""} - {_text(day.get("event_id")) for day in days})
+        } - {_text(row.get("event_id")) for row in visible})
+        hidden.update(sources - accepted)
         self.timeline = visible
         self._writing_days_only = True
         # Only erase facts that can be traced to a hidden entry. The ledger
@@ -1196,6 +1264,21 @@ def _unique_text(values: Iterable[Any]) -> List[str]:
         if text and text not in result:
             result.append(text)
     return result
+
+
+def _opening_age(settings: Mapping[str, Any], player_state: Any) -> Optional[int]:
+    """A missing ledger can be rebuilt years after the story began."""
+    origin = settings.get("story_origin")
+    projected = settings.get("age")
+    initial = origin.get("starting_age") if isinstance(origin, Mapping) else None
+    legacy = projected.get("age") if isinstance(projected, Mapping) else None
+    if isinstance(legacy, str) and re.fullmatch(r"[0-9]{1,3}", legacy.strip()):
+        legacy = int(legacy.strip())
+    for age in (initial, legacy):
+        if type(age) is int and 0 <= age <= 120:
+            return age
+    # Preserve compatibility with saves that only have the player field.
+    return _int_or_none(_value(player_state, "age", None))
 
 
 def _int_or_none(value: Any) -> Optional[int]:

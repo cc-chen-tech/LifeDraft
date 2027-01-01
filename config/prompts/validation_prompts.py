@@ -8,6 +8,8 @@ Contains:
 
 from typing import Any, Dict, List, Optional
 
+from src.ai.prompt_sanitizer import companion_personalities, protagonist_personality
+
 
 def get_story_analysis_prompt(
     story_text: str,
@@ -231,8 +233,7 @@ def get_consistency_validation_prompt(
         name = character_settings.get(
             "name", "主角" if language == "zh" else "Protagonist"
         )
-        personality = character_settings.get("personality", {})
-        traits = personality.get("traits", [])
+        traits = protagonist_personality(character_settings)
         if traits:
             if language == "zh":
                 personality_context = f"\n【主角性格特征】{name}：{'、'.join(traits)}"
@@ -242,14 +243,11 @@ def get_consistency_validation_prompt(
                 )
 
         # Key people personalities
-        relationships = character_settings.get("relationships", {})
-        key_people = relationships.get("key_people", [])
-        people_lines = []
-        for person in key_people:
-            p_name = person.get("name", "")
-            p_personality = person.get("personality", "")
-            if p_name and p_personality:
-                people_lines.append(f"- {p_name}: {p_personality}")
+        separator = "、" if language == "zh" else ", "
+        people_lines = [
+            f"- {person}: {separator.join(items)}"
+            for person, items in companion_personalities(character_settings) if items
+        ]
 
         if people_lines:
             if language == "zh":

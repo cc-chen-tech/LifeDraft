@@ -44,7 +44,9 @@ def daily_records(state: Mapping[str, Any]) -> list[Record]:
     if timeline.get("version") != 2:
         return []
     history = _records(state.get("day_history"))
-    return writing_days(timeline, history) if get_feature("daily_choice_payoff") else history
+    if get_feature("daily_choice_payoff"):
+        return writing_days(timeline, history, state)
+    return history
 
 
 def recent_decisions(state: Mapping[str, Any]) -> list[Record]:

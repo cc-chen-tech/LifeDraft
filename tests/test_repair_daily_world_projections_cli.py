@@ -44,7 +44,6 @@ from src.services.daily_world_projection_repair import (
 pytestmark = [pytest.mark.unit]
 
 
-
 class WakeRecorder:
     def __init__(self) -> None:
         self.wake_count = 0
@@ -2064,7 +2063,7 @@ def test_wait_timeout_is_terminal_but_never_reports_complete(
 
 
 def test_wait_restore_on_wake_never_reports_complete(
-    db_engine, tmp_path: Path, capsys
+    db_engine, tmp_path: Path, capsys, fake_clock
 ) -> None:
     """A concurrently restored audit is non-complete even when no work remains."""
 
@@ -2073,6 +2072,8 @@ def test_wait_restore_on_wake_never_reports_complete(
         _seed_game(session, _candidate_state("restore-on-wake"))
     report = scan_latest_game_states(sessions)
 
+    # Exercise the second wake even if coverage slows the first DB verification.
+    service = RestoreOnSecondWake(sessions)
     exit_code = cli.run(
         [
             "--apply",
@@ -2085,18 +2086,21 @@ def test_wait_restore_on_wake_never_reports_complete(
             "1",
         ],
         session_factory=sessions,
-        projection_service=RestoreOnSecondWake(sessions),
+        projection_service=service,
+        monotonic=fake_clock,
+        sleep=fake_clock.advance,
     )
 
     captured = capsys.readouterr()
     assert exit_code == 4
+    assert service.wake_count == 2
     assert '"status":"complete"' not in captured.out
     with sessions() as session:
         assert session.query(DailyWorldProjectionRepairAudit).one().status == "restored"
 
 
 def test_wait_cas_miss_maps_durable_restored_status_to_incomplete(
-    db_engine, tmp_path: Path, capsys, monkeypatch
+    db_engine, tmp_path: Path, capsys, fake_clock, monkeypatch
 ) -> None:
     """A failed terminal CAS must map the durable winner, never assume success."""
 
@@ -2107,6 +2111,7 @@ def test_wait_cas_miss_maps_durable_restored_status_to_incomplete(
     original_mark = cli._mark_audit_terminal
 
     def restore_before_mark(session_factory, audit_id, *, status, digest_after):
+        assert status == "failed_fenced"
         with sessions() as session:
             audit = session.get(DailyWorldProjectionRepairAudit, audit_id)
             audit.status = "restored"
@@ -2120,6 +2125,7 @@ def test_wait_cas_miss_maps_durable_restored_status_to_incomplete(
 
     monkeypatch.setattr(cli, "_mark_audit_terminal", restore_before_mark)
 
+    service = SecondGameFencingWake(sessions, game_id)
     exit_code = cli.run(
         [
             "--apply",
@@ -2132,11 +2138,14 @@ def test_wait_cas_miss_maps_durable_restored_status_to_incomplete(
             "1",
         ],
         session_factory=sessions,
-        projection_service=SecondGameFencingWake(sessions, game_id),
+        projection_service=service,
+        monotonic=fake_clock,
+        sleep=fake_clock.advance,
     )
 
     captured = capsys.readouterr()
     assert exit_code == 4
+    assert service.wake_count == 2
     assert '"status":"complete"' not in captured.out
     with sessions() as session:
         assert session.query(DailyWorldProjectionRepairAudit).one().status == "restored"

@@ -24,6 +24,7 @@ from src.ai.prose_length import (
     StoryTooLongError,
     check_prose_limit,
     generate_bounded_prose,
+    notify_prose_retry,
     replacement_length_hint,
 )
 from src.ai.quick_validator import render_quick_retry_issue
@@ -531,9 +532,6 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             return rewritten_story
 
         logger.warning("[StoryRewrite] Quick validation failed count=%d", len(result.issues))
-        if status_callback:
-            status_callback("retrying")
-            status_callback("retry")
 
         daily = is_daily_timeline(player_state)
         retry_lines = "\n".join(
@@ -556,6 +554,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
                 + "\nKeep the requested scope and output format. Follow the character setup, world boundary, and preset key people relationships."
             )
 
+        notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
         retry_story = self._call_prose(
             generation_tracker,
             selection=selection,
@@ -705,8 +704,6 @@ Please generate a brand new story based on the above context, ensuring logical c
                     "[StoryRegenerate] Quick validation failed count=%d",
                     len(quick_result.issues),
                 )
-                if status_callback:
-                    status_callback("retry")
                 daily = is_daily_timeline(player_state)
                 retry_lines = "\n".join(
                     f"- {render_quick_retry_issue(issue, daily=daily)}" for issue in quick_result.issues
@@ -727,6 +724,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                         + retry_lines
                         + "\nRegenerate the story while strictly following the character setup, realistic-world boundary, and preset key people relationships."
                     )
+                notify_prose_retry(generation_tracker, status_callback)
                 regenerated_story = self._call_prose(
                     generation_tracker,
                     shadow_entry="regenerate",

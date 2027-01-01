@@ -10,6 +10,7 @@ from src.game.daily_timeline import (
     is_daily_timeline,
     legacy_position_day_index,
     migrate_legacy_state,
+    weekly_slot,
 )
 from src.game.story_scene_version import scene_version_key, story_text
 
@@ -17,21 +18,35 @@ _MARKER = "pending_weekly"
 Slot = tuple[int, int]
 
 
+def weekly_scene_slot(week: Any, number: Any) -> Optional[Slot]:
+    """Keep scene identity exact. Calendar date rounding cannot authorize artwork."""
+    if isinstance(week, bool) or isinstance(number, bool):
+        return None
+    return weekly_slot(week, number)
+
+
 def remember_pending_scene(state: dict[str, Any]) -> None:
     """Record only the original slot and the projected event's identity, never its prose."""
-    week, number = state.get("week"), state.get("current_round")
+    slot = weekly_scene_slot(state.get("week", 0), state.get("current_round", 0))
+    if slot is None:
+        return
+    week, number = slot
     event, timeline = state["current_event_data"], state["timeline"]
     if (
-        type(week) is not int
-        or week < 0
-        or type(number) is not int
+        week < 0
         or number not in range(3)
         or not story_text(event)
         or event.get("story_date") != timeline["current_date"]
     ):
         return
+    from src.game.weekly_records import weekly_draft_scene_key
+
     key = scene_version_key(event, timeline["current_date"])
-    state.setdefault("scene_versions", {})[_MARKER] = f"{week}:{number}:{key}"
+    versions = state.setdefault("scene_versions", {})
+    versions[_MARKER] = f"{week}:{number}:{key}"
+    binding = weekly_draft_scene_key(state, slot)
+    if binding:
+        versions[f"{week}:{number}"] = binding
 
 
 @dataclass(frozen=True)
@@ -56,7 +71,7 @@ class PendingWeeklyScene:
             return False
         # Reconstruct only the inputs to the projection, not the entire save history.
         fields = ("week", "current_round", "current_event_data", "character_settings")
-        projected = migrate_legacy_state({name: saved.get(name) for name in fields})
+        projected = migrate_legacy_state({name: saved[name] for name in fields if name in saved})
         return pending_weekly_scene(projected) == self
 
 

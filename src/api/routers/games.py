@@ -37,11 +37,14 @@ from src.database.models import Game, SessionLocal
 from src.database.state_repository import StaleGameState
 from src.game.game_initializer import GameInitializer
 from src.game.game_loop import GameLoop
+from src.game.profile_name import renamed_profile
 from src.game.state import PlayerState
 from src.game.story_origin import (StoryOriginLocked,
                                    StoryOriginRevisionConflict,
                                    canonical_story_settings,
-                                   rebase_draft_story_origin)
+                                   rebase_draft_story_origin,
+                                   refresh_draft_profile,
+                                   refresh_draft_relationships)
 from src.utils.legacy_data import strip_retired_wealth_keys
 from src.utils.language import detect_language_from_state
 
@@ -63,11 +66,22 @@ def _format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
 
 def _deep_merge_dicts(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     """Merge nested character settings without dropping unrelated existing fields."""
+    current, patch = existing.get("traits"), updates.get("traits")
+    if "traits" in existing and not isinstance(current, dict) and isinstance(patch, dict):
+        # Older saves keep personality directly in traits. Promote that field
+        # before merging interests, including an explicit clear. Missing traits
+        # must still allow a legacy personality card to supply its description.
+        previous = current if isinstance(current, (str, list)) else None
+        existing = {**existing, "traits": {"personality": previous}}
+    return _merge_nested_fields(existing, updates)
+
+
+def _merge_nested_fields(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(existing)
     for key, value in updates.items():
         current_value = merged.get(key)
         if isinstance(current_value, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(current_value, value)
+            merged[key] = _merge_nested_fields(current_value, value)
         else:
             merged[key] = value
     return merged
@@ -87,6 +101,9 @@ def _public_player_state(state: Any, game_loop: GameLoop) -> Dict[str, Any]:
     payload = dict(state.to_dict())
     payload.pop("last_story_rewrite", None)
     payload.pop("four_week_rejections", None)
+    from src.game.weekly_records import story_view
+
+    payload = story_view(payload)
     language = getattr(game_loop, "language", None)
     if language in ("zh", "en"):
         payload["language"] = language
@@ -548,12 +565,13 @@ async def update_character_settings(
         game_session = session_store.get(game_id, user_id=user_id)
         require_confirmed_session(game_session)
         db = get_db()
-        state_data = db.load_saved_game(game_id, user_id)
-        if state_data is None:
+        source = db.load_profile_source(game_id, user_id)
+        if source is None:
             raise HTTPException(
                 status_code=404, detail="Game not found or not owned by user"
             )
 
+        state_data, version = source
         existing_settings = state_data.get("character_settings") or {}
         if not isinstance(existing_settings, dict):
             existing_settings = {}
@@ -575,14 +593,23 @@ async def update_character_settings(
         merged_settings = strip_retired_wealth_keys(merged_settings)
 
         updated_state = dict(state_data)
-        updated_state["character_settings"] = merged_settings
         if req.player_name is not None and req.player_name.strip():
             updated_state["player_name"] = req.player_name.strip()
+            merged_settings = renamed_profile(
+                merged_settings, state_data.get("player_name"), updated_state["player_name"],
+            )
+        updated_state["character_settings"] = merged_settings
         if req.life_vision is not None:
             updated_state["life_vision"] = req.life_vision
+        profile_refreshed = refresh_draft_profile(state_data, updated_state)
+        roster_refreshed = refresh_draft_relationships(state_data, updated_state)
         player_state = PlayerState.from_dict(updated_state)
 
-        if not db.save_game_progress(game_id, player_state):
+        try:
+            saved = db.save_game_progress(game_id, player_state, expected_profile=version)
+        except StaleGameState as exc:
+            raise HTTPException(409, detail={"code": "character_settings_conflict"}) from exc
+        if not saved:
             raise HTTPException(status_code=500, detail="Failed to save character settings")
 
         settings_changed = (
@@ -599,6 +626,12 @@ async def update_character_settings(
         )
         if settings_changed and game_session and game_session.game_loop and game_session.game_loop.player_state:
             game_session.game_loop.player_state.character_settings = merged_settings
+            if roster_refreshed:
+                game_session.game_loop.player_state.relationships = player_state.relationships
+                game_session.game_loop.player_state.characters = player_state.characters
+                game_session.game_loop.player_state.draft_cast_members = player_state.draft_cast_members
+            if profile_refreshed:
+                game_session.game_loop.player_state.continuity_ledger = player_state.continuity_ledger
             if req.player_name is not None and req.player_name.strip():
                 game_session.game_loop.player_state.player_name = req.player_name.strip()
             if req.life_vision is not None:
@@ -629,10 +662,11 @@ async def replace_story_origin(
         game_session = session_store.get(game_id, user_id=user_id)
         require_confirmed_session(game_session)
         db = get_db()
-        state_data = db.load_saved_game(game_id, user_id)
-        if state_data is None:
+        source = db.load_profile_source(game_id, user_id)
+        if source is None:
             raise HTTPException(status_code=404, detail="Game not found or not owned by user")
 
+        state_data, version = source
         try:
             updated_state = rebase_draft_story_origin(
                 state_data,
@@ -653,17 +687,10 @@ async def replace_story_origin(
             raise HTTPException(status_code=422, detail={"code": str(exc)})
 
         player_state = PlayerState.from_dict(updated_state)
-        save_origin = getattr(db, "save_story_origin_progress", None)
         try:
-            saved = (
-                save_origin(
-                    game_id,
-                    user_id,
-                    player_state,
-                    expected_revision=req.expected_revision,
-                )
-                if callable(save_origin)
-                else db.save_game_progress(game_id, player_state)
+            saved = db.save_story_origin_progress(
+                game_id, user_id, player_state,
+                expected_revision=req.expected_revision, expected_profile=version,
             )
         except StoryOriginRevisionConflict:
             raise HTTPException(

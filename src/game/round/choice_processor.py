@@ -12,10 +12,12 @@ from src.ai.budgets import resolve_information_budget
 from src.ai.models import GameEvent
 from src.ai.provider_attempts import bind_choice_auxiliary
 from src.ai.summary_generator import compact_display_summary
+from src.game.weekly_choices import weekly_slot_blocked
 from src.game.narrative_manager import NarrativeManager
 from src.game.continuity_ledger import ContinuityLedger
 from src.game.effects import normalize_gameplay_effects
 from src.game.world_model_updater import WorldModelUpdater
+from src.game.weekly_records import archive_weekly_drafts, story_view
 from src.observability.story_delivery import bind_delivery_worker
 
 if TYPE_CHECKING:
@@ -100,6 +102,9 @@ class RoundChoiceProcessor:
         if not player_state:
             raise ValueError("Game not started.")
 
+        if weekly_slot_blocked(player_state):
+            raise ValueError("stale_event_revision")
+
         current_event = self.current_event
         if not current_event:
             raise ValueError("No current event. Generate a round event first.")
@@ -179,6 +184,9 @@ class RoundChoiceProcessor:
         player_state = self.player_state
         if not player_state:
             raise ValueError("Game not started.")
+
+        if weekly_slot_blocked(player_state):
+            raise ValueError("stale_event_revision")
 
         current_event = self.current_event
         if not current_event:
@@ -393,6 +401,7 @@ class RoundChoiceProcessor:
         }
         if is_custom:
             round_record["is_custom"] = True
+        archive_weekly_drafts(player_state, (completed_week, completed_round))
         player_state.round_history.append(round_record)
 
         story_entry = {
@@ -623,7 +632,7 @@ class RoundChoiceProcessor:
         """用 AI 生成自定义选择的属性变化。委托给 StoryService。"""
         player_state = self.player_state
         character_settings = player_state.character_settings if player_state else {}
-        current_state = player_state.to_dict() if player_state else {}
+        current_state = story_view(player_state.to_dict()) if player_state else {}
         return self.story_service.generate_custom_choice_effects(
             event_description, custom_text, character_settings, current_state
         )
@@ -634,7 +643,7 @@ class RoundChoiceProcessor:
         """用 AI 生成自定义选择的结果。委托给 StoryService。"""
         player_state = self.player_state
         character_settings = player_state.character_settings if player_state else {}
-        current_state = player_state.to_dict() if player_state else {}
+        current_state = story_view(player_state.to_dict()) if player_state else {}
         return self.story_service.generate_custom_choice_result(
             event_description, custom_text, character_settings, current_state
         )
@@ -652,7 +661,7 @@ class RoundChoiceProcessor:
         """Generate a detailed story continuation. Delegates to StoryService."""
         effective_state = player_state or self.player_state
         character_settings = effective_state.character_settings if effective_state else {}
-        player_state_dict = effective_state.to_dict() if effective_state else {}
+        player_state_dict = story_view(effective_state.to_dict()) if effective_state else {}
         return self.story_service.generate_story_continuation(
             event_description,
             chosen_option,

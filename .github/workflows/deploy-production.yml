@@ -117,11 +117,14 @@ jobs:
               core.warning('Manual production deployment is proceeding before Model Smoke succeeds.');
             }
             // E2E completion prepares a smoke run; this path cannot deploy.
-            if (context.payload.workflow_run?.name === 'E2E Tests') {
+            const preparingSmoke = context.payload.workflow_run?.name === 'E2E Tests';
+            if (preparingSmoke) {
               requiredWorkflows.pop();
             }
             const sha = '${{ steps.resolve.outputs.deploy_sha }}';
-            const deadline = Date.now() + 15 * 60 * 1000;
+            // E2E often finishes while the full backend suite is still running.
+            // A deployment request after smoke keeps its shorter deadline.
+            const deadline = Date.now() + (preparingSmoke ? 45 : 15) * 60 * 1000;
 
             while (true) {
               const { data } = await github.rest.actions.listWorkflowRunsForRepo({

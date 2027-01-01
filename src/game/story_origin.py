@@ -312,6 +312,201 @@ def story_origin_is_locked(state: Mapping[str, Any]) -> bool:
     )
 
 
+def _profile_identities(state: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    from src.game.continuity_ledger import ContinuityLedger
+
+    fresh = ContinuityLedger()
+    fresh.seed_authoritative_identities(state)
+    return fresh.immutable_identities
+
+
+def is_unplayed_profile(state: Mapping[str, Any]) -> bool:
+    """Check the original snapshot before refreshing identities or retiring draft art."""
+    ledger = state.get("continuity_ledger", {})
+    if not isinstance(ledger, dict):
+        return False
+    # Some weekly imports carry an opaque pre-v2 timeline. A normal settings
+    # save must still work, but an uncertain day must never allow reseeding.
+    timeline = state.get("timeline")
+    if timeline is not None and (
+        not isinstance(timeline, Mapping) or timeline.get("day_index", 0) not in (0, "0")
+    ):
+        return False
+    return not (
+        story_origin_is_locked(state)
+        or state.get("week", 0) not in (0, "0")
+        or state.get("current_round", 0) not in (0, "0")
+        or state.get("last_round_full_story")
+        or ledger.get("timeline") or ledger.get("completed_events")
+    )
+
+
+def refresh_draft_relationships(
+    previous: Mapping[str, Any], updated: Dict[str, Any],
+) -> bool:
+    """Replace only intact, neutral mirrors of a changed pre-play roster."""
+    from src.game.relationship_authority import draft_cards, initial_relationships
+
+    original = previous.get("character_settings")
+    settings = updated.get("character_settings")
+    if not isinstance(original, dict) or not isinstance(settings, dict):
+        return False
+    if original.get("relationships") == settings.get("relationships"):
+        return False
+    if not is_unplayed_profile(previous):
+        return False
+    try:
+        old = draft_cards(original)
+        new = draft_cards(settings)
+    except ValueError:
+        # Leave old mirrors alone if their source cannot be reconstructed.
+        return False
+
+    scores = dict(previous.get("relationships") or {})
+    cast = dict(previous.get("characters") or {})
+    neutral, created = initial_relationships(original)
+    _, replacement = initial_relationships(settings)
+    provenance = previous.get("draft_cast_members")
+    if provenance is None:
+        # A legacy full card could be a manual collection. Only the original
+        # initializer shape, with its matching score, can prove ownership.
+        owned = {
+            name for name in old
+            if (scores.get(name), cast.get(name)) == (neutral[name], created.get(name))
+        }
+    else:
+        owned = set(provenance).intersection(old)
+    if not cast:
+        # A cold reader fills only an empty table. Preserve that view before
+        # inserting the first explicit row, including any saved score.
+        for name, card in old.items():
+            affinity = scores.setdefault(name, card["affinity"])
+            cast[name] = {**card, "affinity": affinity}
+
+    for name in dict.fromkeys((*old, *new)):
+        if old.get(name) == new.get(name) and created.get(name) == replacement.get(name):
+            continue
+        if name in old:
+            if name not in owned:
+                continue
+            # Match the entire card AND score. Creation stores a neutral
+            # mirror, loading can expand it, later saves use the full card.
+            card = old[name]
+            current = scores.get(name), cast.get(name)
+            initial = neutral[name], created.get(name)
+            loaded = neutral[name], {**card, "affinity": neutral[name]}
+            if current not in (initial, loaded, (card["affinity"], card)):
+                owned.discard(name)
+                continue
+            if card.get("interaction_count") or card.get("relationship_history"):
+                continue
+            if name not in new:
+                scores.pop(name, None)
+                cast.pop(name, None)
+                continue
+            if current == initial and name in created and name in replacement and (
+                new[name] == {**card, "role": new[name]["role"]}
+            ):
+                # Preserve the existing creation record for a role-only edit.
+                cast[name] = replacement[name]
+                continue
+        elif name in scores or name in cast:
+            continue
+        owned.add(name)
+        scores[name] = new[name]["affinity"]
+        cast[name] = new[name]
+
+    members = [name for name in new if name in owned]
+    changed = (
+        scores != previous.get("relationships", {}) or cast != previous.get("characters", {})
+        or members != provenance
+    )
+    if changed:
+        updated.update(relationships=scores, characters=cast, draft_cast_members=members)
+    return changed
+
+
+def refresh_draft_profile(
+    previous: Mapping[str, Any], updated: Dict[str, Any],
+) -> bool:
+    """Refresh only changed draft identities. Never edit a played ledger."""
+    ledger = previous.get("continuity_ledger")
+    if not isinstance(ledger, dict) or not is_unplayed_profile(previous):
+        return False
+    known = ledger.get("immutable_identities")
+    if not isinstance(known, dict) or not known:
+        return False
+    before = _profile_identities(previous)
+    after = _profile_identities(updated)
+    identities = dict(known)
+    for name, identity in known.items():
+        old, new = before.get(name), after.get(name)
+        if not old or old == new or not isinstance(identity, dict):
+            continue
+        if identity.get("source") != old["source"]:
+            continue
+        if not new:
+            del identities[name]
+            continue
+        # Keep aliases, recorded facts and fields unrelated to this edit.
+        changed = {key: value for key, value in new.items() if old.get(key) != value}
+        identities[name] = {**identity, **changed}
+
+    # Do not materialize a hero on a draft that still relies on lazy seeding.
+    hero = updated.get("player_name")
+    if previous.get("player_name") in known and hero in after and hero not in known:
+        identities[hero] = after[hero]
+    if identities == known:
+        return False
+    updated["continuity_ledger"] = {**ledger, "immutable_identities": identities}
+    return True
+
+
+def _retain_independent_draft_cards(state: Dict[str, Any]) -> None:
+    """Keep independent collection choices on the isolated copy of a draft."""
+    from src.game.state import CharacterState
+
+    def names(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(n, str) and n.strip() for n in value)
+
+    exclusions = state.get("collection_exclusions", {})
+    if not isinstance(exclusions, dict) or not all(names(group) for group in exclusions.values()):
+        # The reader's removals survive a reset. An unreadable list cannot
+        # authorize either restoring the deleted entries or erasing the list.
+        raise ValueError("invalid_collection_exclusions")
+
+    owned = state.pop("draft_cast_members", None)
+    cards, scores = state.get("characters"), state.get("relationships")
+    state["characters"], state["relationships"] = {}, {}
+    if not isinstance(cards, dict) or not isinstance(scores, dict) or not is_unplayed_profile(state):
+        return
+    if owned is not None and not names(owned):
+        return
+    generated = set(_profile_identities(state) if owned is None else owned)
+    excluded = set(exclusions.get("characters", []))
+    for name, card in cards.items():
+        if not isinstance(name, str) or not name.strip() or name in generated or name in excluded:
+            continue
+        score = scores.get(name)
+        # A roster edit can leave an old-world card with interactions behind.
+        # Keep only unchanged manual defaults, including exact numeric types.
+        if not isinstance(card, dict) or type(score) is not int or not 0 <= score <= 100:
+            continue
+        expected = CharacterState(name=name, affinity=score).model_dump()
+        if card != expected:
+            continue
+        try:
+            CharacterState.model_validate(card, strict=True)
+        except ValueError:
+            # Python equality alone accepts True == 1 and 80.0 == 80,
+            # including in nested event thresholds.
+            continue
+        state["characters"][name] = card
+        state["relationships"][name] = score
+    if state["characters"]:
+        state["draft_cast_members"] = []
+
+
 def rebase_draft_story_origin(
     state: Mapping[str, Any],
     candidate: Mapping[str, Any],
@@ -341,6 +536,7 @@ def rebase_draft_story_origin(
     projected_settings = project_story_origin(current_settings, normalized_candidate)
 
     updated = deepcopy(dict(state))
+    _retain_independent_draft_cards(updated)
     updated["character_settings"] = projected_settings
     updated["age"] = normalized_candidate["starting_age"]
     updated["timeline_version"] = 2
@@ -350,11 +546,19 @@ def rebase_draft_story_origin(
     updated["next_age_day"] = 365
 
     # Every value below is derived from the old origin and must be regenerated.
-    updated["relationships"] = {}
-    updated["characters"] = {}
     updated["scheduled_events"] = []
     updated["pending_character_introductions"] = []
     updated["narrative_style_id"] = None
     updated["current_event_data"] = None
     updated["resume_view"] = None
+
+    # The ledger normally only merges new roles. An origin change replaces
+    # the source profile itself. Refresh only previously materialized names:
+    # a new draft may still be waiting for its occupation or player name.
+    ledger = updated.get("continuity_ledger")
+    if isinstance(ledger, dict) and ledger.get("immutable_identities"):
+        ledger["immutable_identities"] = {
+            name: identity for name, identity in _profile_identities(updated).items()
+            if name in ledger["immutable_identities"]
+        }
     return updated
