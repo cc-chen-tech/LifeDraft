@@ -60,6 +60,14 @@ def build_entity_recognition_history(player_state: Any) -> List[Dict[str, Any]]:
     source = daily_history if has_daily_story else legacy_history
     history = [deepcopy(dict(entry)) for entry in source if isinstance(entry, Mapping)]
 
+    if has_daily_story:
+        from config.feature_flags import get_feature
+
+        if get_feature("daily_story_evidence"):
+            # The menu can be the only place a person or location is mentioned.
+            for entry in history:
+                entry.pop("choice", None)
+
     current_event = getattr(player_state, "current_event_data", None)
     if not isinstance(current_event, Mapping):
         return history

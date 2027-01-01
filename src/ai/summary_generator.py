@@ -504,10 +504,12 @@ class SummaryGenerator:
         Returns:
             Dict with 'summary', 'event_concluded', 'storyline_updates'
         """
+        from config.feature_flags import get_feature
         from config.prompts import get_narrative_compression_prompt
 
         logger.info(f"[Narrative] Compressing story of {len(story)} chars")
 
+        observed = get_feature("daily_story_evidence")
         prompt = get_narrative_compression_prompt(
             story,
             choice,
@@ -534,6 +536,7 @@ class SummaryGenerator:
                     user_prompt=user_prompt,
                     temperature=0.5,
                     max_tokens=4096,
+                    thinking=False if observed else None,
                 )
 
                 data = extract_json(content)
@@ -553,7 +556,7 @@ class SummaryGenerator:
                         f"event_concluded={bool(event_concluded)}"
                     )
                     memory = normalize_narrative_memory(
-                        data.get("narrative_memory"), f"{story}\n{choice}", pending_causes or []
+                        data.get("narrative_memory"), story if observed else f"{story}\n{choice}", pending_causes or []
                     )
                     return {
                         "summary": summary,
@@ -613,10 +616,12 @@ class SummaryGenerator:
         Returns:
             Dict with all world extraction fields.
         """
+        from config.feature_flags import get_feature
         from config.prompts import get_world_extraction_prompt
 
         logger.info(f"[WorldExtract] Extracting world updates from {len(story)} chars")
 
+        observed = get_feature("daily_story_evidence")
         prompt = get_world_extraction_prompt(
             story,
             choice,
@@ -653,6 +658,7 @@ class SummaryGenerator:
                     user_prompt=user_prompt,
                     temperature=0.5,
                     max_tokens=4096,
+                    thinking=False if observed else None,
                 )
 
                 data = extract_json(content)
@@ -697,11 +703,12 @@ class SummaryGenerator:
         from config.prompts import get_daily_world_projection_prompt
         from src.game.world_projection_schema import (
             WorldProjectionExtractionError,
+            observed_projection_only,
             validate_projection_payload,
         )
 
         prompt = get_daily_world_projection_prompt(
-            story, options, language, tracked_state
+            story, [] if observed_projection_only() else options, language, tracked_state
         )
         system_prompt = get_system_prompt("story_compressor", language)
         last_error: Optional[WorldProjectionExtractionError] = None

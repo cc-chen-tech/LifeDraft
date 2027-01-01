@@ -7,7 +7,7 @@ Contains:
 """
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 
@@ -36,9 +36,26 @@ def get_daily_world_projection_prompt(
     language: str,
     tracked_state: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Request a typed story patch and one conditional patch per daily option."""
-    options_json = json.dumps(list(options), ensure_ascii=False, default=str)
+    """Extract accepted story changes, optionally including conditional branches."""
+    from src.game.world_projection_schema import observed_projection_only
+
     tracked_json = json.dumps(tracked_state or {}, ensure_ascii=False, default=str)
+    if observed_projection_only():
+        example = f'{{"schema_version":1,"story_patch":{_DAILY_WORLD_PATCH_EXAMPLE},"option_patches":{{}}}}'
+        if language == "zh":
+            instructions = (
+                "只提取正文明确写出的世界变化。请求、打算和提议不能证明对方答应、已经抵达或办成。"
+                "参考资料仅用于识别人和地点。无变化时各类数组留空。只返回以下 JSON 结构，"
+                "option_patches 必须为 {}。"
+            )
+            return f"{instructions}\n{_LOCATION_RULES_ZH}\n正文\n{story}\n参考资料\n{tracked_json}\n{example}"
+        return (
+            "Extract only changes explicitly established in the story. A request or a plan does not "
+            "establish consent, arrival or success. Use tracked data for recognition only. "
+            "Leave unchanged arrays empty. Return JSON only with an empty option_patches object.\n"
+            f"{_LOCATION_RULES_EN}\nStory\n{story}\nReference\n{tracked_json}\n{example}"
+        )
+    options_json = json.dumps(list(options), ensure_ascii=False, default=str)
     option_patches_example = _daily_option_patches_example(options)
     if language == "zh":
         return f"""从已接受的每日故事中提取派生世界变化。故事正文已发生的变化放入 story_patch；每个选项只在该选项被玩家选择后才发生的变化放入 option_patches 对应索引。不得猜测，也不得把选择后的变化写入 story_patch。
@@ -162,13 +179,17 @@ def get_world_extraction_prompt(
                 )
             habits_context = "\n".join(lines)
 
+    from config.feature_flags import get_feature
+
+    observed = get_feature("daily_story_evidence")
     if language == "zh":
+        evidence = '只提取正文中已经发生的事实。计划、转述和有待同意的条件不代表已经执行。保留明确约定的原条件和日期，不能从再次提及之日重新起算。' if observed else f'玩家的选择："{choice}"'
         return f"""请从以下故事中提取世界状态变化：事实更新、伏笔种子、人物习惯、位置变动、职业变动、承诺约定、因果链。
 
 故事原文：
 {story}
 
-玩家的选择："{choice}"{facts_context}{habits_context}
+{evidence}{facts_context}{habits_context}
 
 【输出要求 - 必须返回JSON格式】
 {{
@@ -270,12 +291,13 @@ def get_world_extraction_prompt(
 
 只返回JSON，不要其他文本"""
     else:
+        evidence = 'Record only changes established by the prose. Plans, reports and terms awaiting consent are not actions. Keep original terms and dates. A reminder cannot reset a deadline.' if observed else f'Player\'s choice: "{choice}"'
         return f"""Extract world state changes from the following story: fact updates, foreshadowing seeds, character habits, location changes, career changes, commitments, and causal chains.
 
 Original story:
 {story}
 
-Player's choice: "{choice}"{facts_context}{habits_context}
+{evidence}{facts_context}{habits_context}
 
 [Output - MUST return JSON format]
 {{

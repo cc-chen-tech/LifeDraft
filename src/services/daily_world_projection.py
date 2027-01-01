@@ -40,7 +40,10 @@ from src.game.daily_timeline import is_daily_timeline
 from src.game.world_projection_coverage import detect_world_change_signals
 from src.game.world_projection_schema import (
     WorldProjectionExtractionError,
+    WorldProjectionPayload,
     compute_projection_source_hash,
+    projection_request_policy,
+    validate_projection_payload,
 )
 from src.game.world_projection_state import (
     apply_contiguous_world_projections,
@@ -1037,6 +1040,16 @@ class DailyWorldProjectionService:
                         source_day["_history_day_index"] = event.get(
                             "day_index", data["timeline"]["day_index"]
                         )
+                    if (
+                        get_feature("daily_projection_observed_only")
+                        and event is not data.get("current_event_data")
+                        and event.get("status", "committed") == "committed"
+                        and type(event.get("day_index")) is int
+                        and type(event.get("choice_option_index")) is int
+                        and 0 <= event["choice_option_index"] < len(options)
+                    ):
+                        source_day["_history_day_index"] = event["day_index"]
+                        source_day["_selected_option_index"] = event["choice_option_index"]
                     return {
                         **source_day,
                         "revision": revision,
@@ -1196,7 +1209,19 @@ class DailyWorldProjectionService:
                     .limit(min(row.attempt_count, MAX_FAILED_EXTRACTION_ATTEMPTS))
                 )
                 reduced_tokens = any(code == "provider_max_tokens_rejected" for code, in history)
+            repair_choice = None
+            if (
+                get_feature("daily_projection_observed_only")
+                and getattr(row, "repair_audit_id", None) is not None
+            ):
+                identity = (
+                    row.event_id, row.revision, row.day_index,
+                    row.source_hash, row.repair_selected_option_index,
+                )
+                if identity in repair_projection_only_identities(session, row.game_id):
+                    repair_choice = row.repair_selected_option_index
             return SimpleNamespace(
+                repair_choice=repair_choice,
                 reduced_tokens=reduced_tokens,
                 user_id=getattr(game, "user_id", None),
                 language="en" if getattr(game, "language", None) == "en" else "zh",
@@ -1654,7 +1679,14 @@ class DailyWorldProjectionService:
                 if parent_context is not None
                 else f"projection-{row.projection_id}-{attempt_id}"
             )
-            with diagnostic_context(
+            # A rewind can retain a repair marker but restore an unanswered menu.
+            rebuilding = (
+                row.repair_choice is not None
+                and row.repair_choice == source.get("_selected_option_index")
+            )
+            observed = get_feature("daily_projection_observed_only") and not rebuilding
+            extraction_options = [] if observed else options
+            with projection_request_policy(observed), diagnostic_context(
                 request_id=projection_request_id,
                 operation_id=f"daily-world-projection:{row.game_id}:{row.projection_id}:{attempt_id}",
                 feature="daily_world_projection", operation="extract",
@@ -1662,9 +1694,17 @@ class DailyWorldProjectionService:
                 job_id=row.projection_id, job_type="world_projection", attempt_id=str(attempt_id),
             ):
                 payload = self._extract(
-                    story, options, source.get("tracked_state"),
+                    story, extraction_options, source.get("tracked_state"),
                     language=row.language, reduced_tokens=row.reduced_tokens,
                 )
+                if observed:
+                    # The provider did not see the menu. Only this worker knows
+                    # the durable number of empty slots, including after retries.
+                    if isinstance(payload, WorldProjectionPayload):
+                        payload = payload.model_dump(mode="json")
+                    payload = validate_projection_payload(
+                        payload, story, options, source.get("tracked_state")
+                    )
             done.set()
             if cancel is not None and cancel.is_set():
                 outcome, error_code = "cancelled", "cancelled"
@@ -1701,8 +1741,10 @@ class DailyWorldProjectionService:
                 outcome, error_code = "cancelled", "cancelled"
                 return
             coverage = self._coverage_mapping(
-                detect_world_change_signals(story, options, source.get("tracked_state"))
+                detect_world_change_signals(story, extraction_options, source.get("tracked_state"))
             )
+            if observed:
+                coverage = {**coverage, "observed_only": True, "option_count": len(options)}
             published, attempt_finalized = self._transaction(
                 lambda _session, repo: self._publish_and_finish_attempt(
                     repo,

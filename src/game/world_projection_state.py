@@ -10,6 +10,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Collection, Mapping, Sequence
 
+from config.feature_flags import get_feature
 from src.game.narrative_manager import NarrativeManager
 from src.game.world_model_updater import WorldModelUpdater
 from src.game.world_projection_schema import WorldPatch, compute_projection_source_hash
@@ -278,7 +279,7 @@ def _apply_patch(adapter: _ProjectionStateAdapter, patch: WorldPatch) -> None:
 
 
 def apply_world_projection_patch(
-    state: Any, projection: Any, option_index: int
+    state: Any, projection: Any, option_index: int, *, rebuilding: bool = False
 ) -> bool:
     """Apply one ready projection exactly once to the versioned projection layer."""
 
@@ -328,7 +329,10 @@ def apply_world_projection_patch(
     # A delayed projection belongs to its source day, not the day it was applied.
     adapter = _ProjectionStateAdapter(previous, source["day_index"] // 7)
     _apply_patch(adapter, story_patch)
-    _apply_patch(adapter, option_patch)
+    # A previously applied row or an audited rebuild retains its historical
+    # contract. An old ready row has not yet established any option outcome.
+    if status == "applied" or rebuilding or not get_feature("daily_projection_observed_only"):
+        _apply_patch(adapter, option_patch)
     candidate_world = _sanitize_materialized_world(adapter.materialized_world())
     layer["world"] = {
         category: _attach_provenance(
@@ -609,8 +613,9 @@ def apply_contiguous_world_projections(
         if row.status not in {"ready", "ready_no_change", "applied"}:
             break
         selected = int(record["choice_option_index"])
+        rebuilding = _projection_only_identity(row, selected) in projection_only_identities
         try:
-            changed = apply_world_projection_patch(state, row, selected)
+            changed = apply_world_projection_patch(state, row, selected, rebuilding=rebuilding)
         except Exception:
             # Projection rows are derived and repairable.  A corrupt or
             # incomplete ready payload is a gap, never a reason to reject the
@@ -623,7 +628,7 @@ def apply_contiguous_world_projections(
                 row.day_index,
             )
             break
-        if _projection_only_identity(row, selected) not in projection_only_identities:
+        if not rebuilding:
             expected_identity = {
                 "event_id": row.event_id,
                 "revision": row.revision,

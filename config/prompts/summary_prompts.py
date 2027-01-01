@@ -842,6 +842,39 @@ def numbered_causes(causes: Optional[list[Any]]) -> dict[str, str]:
     return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1) if isinstance(cause, str)}
 
 
+def _scene_results(language: str) -> str:
+    """A scene can answer a question and still leave a reason to keep reading."""
+    if language == "zh":
+        return """【本章实际结果】
+只记正文写到的这一刻。下一步行动另存。打算、条件、转述和人物的猜测都不等于已经发生，不能倒填到总结里。保留谁做了什么、谁作了怎样的回应、谁获得或失去了什么权利或机会。
+event_concluded 指这件事今天有没有结果。允许、拒绝、失败、撤回或付出代价都可能是结果。留有悬念或明天另有选择，并不妨碍今天这件事结束。只在现场的关键行动仍未有答复或结果时填 false。
+
+【剧情线】
+按原来争的事判断。已得到答案就用 resolved，就算答案不如人意。仍在发展才用 continues，保留原先的利害、条件、期限和这次已有的结果。沿用对应 storyline_id，没有编号时沿用原描述。只提及而没有变化的跳过。
+同一个问题的线索、手续、考验和下一道工序都不另开一条。只有出现独立的新问题才用 new，不填编号。每条最多更新一次，普通日常可为空。影响人生走向的用 high，其他值得注意的用 medium。
+
+【叙事记忆】
+每类最多四项，未发生的留空。姓名来自正文。区分人物各自知道和误信的事。intention 只记未完成的打算，完成或放弃用 closed。
+只有行动推翻了先前的信念或做法，turn 才摘录原文（最多40字）并填 change（growth、setback 或 new_goal）。landmark 只记真正改变后续可能性的 promise、betrayal、sacrifice、secret、irreversible，evidence 必须逐字引用正文（最多60字）。
+已发生的原因才可有后果。新可能性用 pending，编号留空。已有后果不要重建，明确兑现或排除才用 resolved，抄录对应编号和原文证据。
+
+只返回JSON，不要其他文本"""
+    return """[Outcome of this scene]
+Record only what is true at the end of the prose. The next choice is stored separately. Plans, terms, reports and beliefs are not accomplished actions. Keep who acted, who answered and what became possible or was lost.
+event_concluded asks if today's action got an answer. A refusal, failure, reversal or cost can be an answer. New suspense or a next decision can coexist with an outcome. Use false only if the central action itself still awaits a response or result.
+
+[Storylines]
+Use resolved when the original question got an answer, even a disappointing one. Use continues only for a live issue that changed. Keep the original stakes, conditions, deadlines and actual progress. Copy the exact storyline_id or the original description if there was no ID. Skip mere mentions.
+Do not turn evidence, procedures, trials or next steps of the same question into new threads. Use new without an ID only for an independent question. Update a thread at most once. Empty is fine. Use high for life-changing events and medium for other significant ones.
+
+[Narrative memory]
+At most four entries per category. Leave missing evidence blank. Copy names from the prose. Distinguish individual knowledge and beliefs. Use intention for outstanding plans, closed if completed or abandoned.
+Only if action overturns a prior belief or pattern, quote prose in turn (40 characters max) and set change to growth, setback or new_goal. For a consequential promise, betrayal, sacrifice, secret or irreversible decision use the corresponding landmark.kind with verbatim prose evidence (60 characters max).
+Only established causes may have consequences. Leave IDs blank for new pending effects. Never recreate existing ones. Use resolved with the matching ID and quoted evidence only when realized or ruled out.
+
+Return ONLY JSON, no other text"""
+
+
 def get_narrative_compression_prompt(
     story: str,
     choice: str,
@@ -856,6 +889,9 @@ def get_narrative_compression_prompt(
     This is the lightweight half of the original get_story_compression_prompt,
     designed to run in parallel with get_world_extraction_prompt.
     """
+    from config.feature_flags import get_feature
+
+    observed = get_feature("daily_story_evidence")
     # Build pending storylines context
     pending_context = ""
     if pending_storylines:
@@ -889,12 +925,13 @@ def get_narrative_compression_prompt(
         )
 
     if language == "zh":
-        return f"""{format_information_budget_requirement("week", language)}请压缩以下故事，判断事件是否已完结，并评估剧情线状态。
+        boundary = '记录截至本章结束的结果，旧记录仅供核对。' if observed else f'玩家的选择："{choice}"'
+        request = f"""{format_information_budget_requirement("week", language)}请压缩以下故事，判断事件是否已完结，并评估剧情线状态。
 
 故事原文：
 {story}
 
-玩家的选择："{choice}"{pending_context}
+{boundary}{pending_context}
 
 【输出要求 - 必须返回JSON格式】
 {{
@@ -925,7 +962,10 @@ def get_narrative_compression_prompt(
   ]
 }}
 
-【事件完结判断规则 - event_concluded】
+"""
+        if observed:
+            return request + _scene_results(language)
+        return request + """【事件完结判断规则 - event_concluded】
 - **true**: 本轮事件已达到自然结局，主角的选择导致了明确的结果，没有重大悬念或未解决的危机
 - **false**: 本轮事件仍在发展中，存在以下情况之一：
   - 冲突尚未解决（如争吵后未和解、危机未解除）
@@ -951,12 +991,13 @@ def get_narrative_compression_prompt(
 
 只返回JSON，不要其他文本"""
     else:
-        return f"""{format_information_budget_requirement("week", language)} Compress the following story, judge if the event is concluded, and evaluate storyline status.
+        boundary = 'Use only the prose for new events. Prior records are for comparison.' if observed else f'Player\'s choice: "{choice}"'
+        request = f"""{format_information_budget_requirement("week", language)} Compress the following story, judge if the event is concluded, and evaluate storyline status.
 
 Original story:
 {story}
 
-Player's choice: "{choice}"{pending_context}
+{boundary}{pending_context}
 
 [Output - MUST return JSON format]
 {{
@@ -987,7 +1028,10 @@ Player's choice: "{choice}"{pending_context}
   ]
 }}
 
-[Event Conclusion Rules - event_concluded]
+"""
+        if observed:
+            return request + _scene_results(language)
+        return request + """[Event Conclusion Rules - event_concluded]
 - **true**: The event reached a natural resolution with no major suspense or unresolved crisis.
 - **false**: The event is still developing (conflict unresolved, consequences not yet revealed, event interrupted, obvious suspense, or major relationship change hasn't stabilized).
 Core judgment: Would the reader naturally think "What happens next?" If yes, event_concluded is false.
