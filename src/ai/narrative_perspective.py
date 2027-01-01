@@ -1,7 +1,7 @@
 """Conservative speech attribution for deterministic perspective checks."""
 
 import re
-from typing import Iterable, Optional
+from typing import Iterable, Literal, Optional
 
 from src.utils.chinese_names import COMMON_SURNAMES, COMPOUND_SURNAMES
 
@@ -108,6 +108,69 @@ def without_attributed_speech(
         return "。"
 
     return _ATTRIBUTED_SPEECH.sub(mask_speech, narrative)
+
+
+# Action cues are for the density check only. The excerpt's scope must not
+# depend on whether a later verb happens to be in this list.
+ZH_FIRST_PERSON_ACTION = re.compile(
+    r"我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)"
+)
+_ZH_WRITTEN_LEAD = re.compile(r"(?:写[着道]|有一[行句][\u3400-\u9fff]{0,6}[字话])[：:]\Z")
+_ZH_FIRST_PERSON = re.compile(
+    r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我"""
+)
+_ZH_SENTENCE = re.compile(r"[。！？\r\n]")
+# A second caption sentence must point at an object independently named
+# in the frame. A new subject like 她并不知道 cannot extend the quotation.
+_ZH_INLINE_COMPLEMENT = re.compile(
+    r"[^我。！？\r\n]*[。！？][这那][张幅帧页](?P<object>[\u3400-\u9fff]{2,5})[里中上][，,]是我"
+    r"[^我，,；;。！？\r\n]{1,64}的[\u3400-\u9fff]{1,10}(?=[。！？])"
+)
+
+
+def chinese_first_person_evidence(
+    text: str, available_people: Optional[Iterable[str]] = None,
+) -> Literal["none", "ambiguous", "direct"]:
+    """An inline excerpt is weak evidence only within independently narrated prose."""
+    people = tuple(available_people or ()) if not isinstance(available_people, str) else ()
+    narrative = without_attributed_speech(text, people)
+    match = _ZH_FIRST_PERSON.search(narrative)
+    if not match:
+        return "none"
+    before = narrative[:match.end() - 1].rstrip(" \t\u3000")
+    complement = _ZH_INLINE_COMPLEMENT.match(narrative, match.end())
+    end = match.end()
+    if complement:
+        label = complement.group("object")
+        if "我" not in label and (label in before or label in narrative[complement.end():]):
+            end = complement.end()
+    if (
+        not _ZH_WRITTEN_LEAD.search(before)
+        or "我" in before or "我" in narrative[end:]
+        or re.search(r"""[“”‘’「」『』"']""", narrative)
+    ):
+        return "direct"
+
+    # Never extend the attribution across a boundary. Require third-person
+    # subjects on both sides, outside the excerpt and its introduction.
+    sentences = [s.strip() for s in _ZH_SENTENCE.split(narrative) if s.strip()]
+    if len(sentences) < 4:
+        return "direct"
+    subjects = ("他", "她") + tuple(
+        name for name in people if isinstance(name, str) and 2 <= len(name) <= 8 and "我" not in name
+    )
+    preceding = _ZH_SENTENCE.split(before)[:-1]
+    following = _ZH_SENTENCE.split(narrative[end:])[1:]
+
+    def anchored(part: list[str]) -> bool:
+        return any(
+            clause.lstrip().startswith(subjects)
+            for sentence in part for clause in re.split(r"[，,；;]", sentence)
+        )
+
+    if anchored(preceding) and anchored(following):
+        return "ambiguous"
+    return "direct"
 
 
 # A contraction or possessive is not a closing quotation. Ordinary dialogue

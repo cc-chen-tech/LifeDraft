@@ -9,6 +9,9 @@ from enum import Enum
 from typing import Iterable
 
 
+POSSIBLE_FIRST_PERSON_QUOTATION = "POSSIBLE_FIRST_PERSON_QUOTATION"
+
+
 class FindingSeverity(str, Enum):
     HARD = "hard"
     WARNING = "warning"
@@ -46,6 +49,8 @@ class ValidationFinding:
 def _legacy_code(message: str, severity: FindingSeverity) -> tuple[str, float]:
     from src.ai.daily_opening import FIRST_DAY_ADVISORY_CODES
 
+    if message == POSSIBLE_FIRST_PERSON_QUOTATION and severity is FindingSeverity.WARNING:
+        return message, 0.35
     if message in FIRST_DAY_ADVISORY_CODES:
         # Preserve bounded advisory codes without logging raw story text.
         return message, 0.35

@@ -47,7 +47,7 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
 
     策略：统计不在引号/对话内的第一人称句子占比，超过阈值则判定失败。
     """
-    from src.ai.narrative_perspective import without_attributed_speech
+    from src.ai.narrative_perspective import ZH_FIRST_PERSON_ACTION, without_attributed_speech
 
     first_person_count = 0
     narrative = without_attributed_speech(story_text, context.get("available_people"))
@@ -58,10 +58,7 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
         sentence = sentence.strip()
         if not sentence:
             continue
-        if re.search(
-            r"我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)",
-            sentence,
-        ):
+        if ZH_FIRST_PERSON_ACTION.search(sentence):
             first_person_count += 1
 
     # 非对话中第一人称占比超过 30% 则可能不是第三人称

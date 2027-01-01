@@ -1608,7 +1608,7 @@ class StoryGenerator:
         ) -> str:
             """Carry concrete failed findings into the next outer prose attempt."""
             lines: list[str] = []
-            for finding in findings[:8]:
+            for finding in _hard_findings(findings)[:8]:
                 code = str(getattr(finding, "code", "VALIDATION_FAILED") or "VALIDATION_FAILED")
                 message = str(getattr(finding, "message", "") or "").strip()
                 evidence = str(getattr(finding, "evidence", "") or "").strip()
