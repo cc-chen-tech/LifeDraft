@@ -60,7 +60,7 @@ def validation_people_names(
 
 def _daily_scores(
     scores: dict[str, int], people: list[str], names: dict[str, set[str]],
-    roles: dict[str, set[str]], hidden: str,
+    roles: dict[str, set[str]], hidden: str, *, closed: bool,
 ) -> dict[str, int]:
     """Exact keys outrank spelling variants, then unique whole roles. Never sum aliases."""
     candidates: dict[str, dict[int, set[int]]] = {}
@@ -73,6 +73,8 @@ def _daily_scores(
             if len(matches) != 1:
                 continue
             recipient, rank = next(iter(matches)), 1 if folded in names else 2
+        elif closed:
+            continue
         else:
             # An open cast can also be supported by an unambiguous mention in the story.
             recipient, rank = key, 0
@@ -100,13 +102,15 @@ class RoundOptionRecovery:
 
     def prepare_daily_options(
         self, options: list[EventOption], state: dict[str, Any],
+        *, screen_all: bool = True,
     ) -> list[EventOption]:
         """Keep safe actions. Only an unusable action needs a new menu slot."""
         from config.prompts._helpers import _collect_available_people
-        from config.prompts.story_prompts import resolve_protagonist_name
+        from config.prompts.story_prompts import resolve_protagonist_name, uses_preset_daily_cast
         from src.observability.story_delivery import note_option_repair
 
         cast = _collect_available_people(self.character_settings)
+        closed = uses_preset_daily_cast(state, self.character_settings)
         hero = resolve_protagonist_name(state, self.character_settings, None)
         # The hero is valid in a label. A derived namesake card cannot receive a
         # score unless the author has declared that other person independently.
@@ -123,11 +127,13 @@ class RoundOptionRecovery:
 
         usable = []
         for option in options:
-            scores = option.effects.get("relationships")
-            if not scores:
+            scores = option.effects.get("relationships", {})
+            if not scores and not screen_all:
+                # Do not promote unrelated shadow warnings to rejections on
+                # the unprotected path. All score-bearing options are checked.
                 usable.append(option)
                 continue
-            resolved = _daily_scores(scores, self.available_people, names, roles, hidden)
+            resolved = _daily_scores(scores, self.available_people, names, roles, hidden, closed=closed)
             for key in unverified_relationship_names(
                 resolved, self.story, self.available_people, self.language,
             ):
@@ -136,14 +142,13 @@ class RoundOptionRecovery:
             if not resolved:
                 del effects["relationships"]
             candidate = option.model_copy(update={"effects": effects})
+            # An alias can change the recipient without changing the key count.
+            reason = "option_cast" if scores and not effects else self._rejection(candidate)
+            if reason:
+                self.reasons.append(reason)
+                self.rejected.add(option.text)
+                continue
             if len(resolved) < len(scores):
-                # Never turn a named but unverified action into a playable blank,
-                # or ignore an unsafe label because the remaining scores look fine.
-                reason = self._rejection(candidate) if effects else "option_cast"
-                if reason:
-                    self.reasons.append(reason)
-                    self.rejected.add(option.text)
-                    continue
                 note_option_repair()
             usable.append(candidate)
         return usable

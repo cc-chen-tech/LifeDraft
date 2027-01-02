@@ -202,19 +202,33 @@ def _menu(first, effects, last):
 
 
 @pytest.mark.parametrize("path", ["edit", "round", "protected"])
-@pytest.mark.parametrize("unsafe", [False, True])
-def test_failed_effect_repair_replaces_just_one_choice_before_publication(path, unsafe):
+@pytest.mark.parametrize(
+    "unsafe,effects",
+    [
+        (False, {"relationships": {"陌生姓名": 2}}),
+        (True, {"relationships": {"陌生姓名": 2}, "mood": 1}),
+        (True, {"relationships": {"医生": 2}}),
+        (False, {"relationships": {"陈平": "2"}}),
+        (False, {"relationships": {"陈平": True}}),
+        (False, {"relationships": {}}),
+    ],
+)
+def test_failed_effect_repair_replaces_just_one_choice_before_publication(path, unsafe, effects):
     story = "林岚在旧仓库找到相册，家属提出索还相册，报馆也想收购。"
+    doctor = bool({"医生", "陈平"}.intersection(effects.get("relationships", {})))
+    if doctor:
+        story = "陈平替她打开仓库。" + story
     first = "请张医生归还相册" if unsafe else "在报馆公开相册"
-    effects = {"relationships": {"陌生姓名": 2}}
-    if unsafe:
-        effects["mood"] = 1
     reply = _menu(first, effects, "把相册交到馆藏室")
     supplement = '{"options":[{"text":"先核对相册里的落款","effects":{"mood":1}}]}'
     initial = [] if path == "edit" else [story, '{"issues":[],"should_retry":false}']
     with round_settings(), round_transport(*initial, reply, supplement) as session:
         set_feature("protect_narrative_candidates", path == "protected")
         generate, args, tracker, requests, _ = session
+        if doctor:
+            args["character_settings"]["relationships"] = {
+                "key_people": [{"name": "陈平", "role": "医生"}]
+            }
         if path == "edit":
             event = args["option_generator"].generate_options_only(
                 story,
@@ -289,9 +303,40 @@ def test_daily_scores_distinguish_hero_from_explicit_namesake_even_in_main_scene
 
 
 def test_weekly_screen_retains_unicode_case_insensitive_evidence():
+    from src.ai.models import GameEvent
+    from src.ai.option_generator import OptionGenerator
+
     menu = RoundOptionRecovery("Mara gave the album to Weiß.", "en", None, ["Mara"])
     option = EventOption(text="Bring receipts to the shop", effects={"relationships": {"WEISS": 2}})
     assert menu.screen([option]) == [option]
+    event = GameEvent(
+        event_id="test", event_description=menu.story,
+        options=[option, EventOption(text="Take the album home", effects={"mood": 1})],
+    )
+    issues = OptionGenerator.validate_options_consistency(event, menu.story, ["Mara"], "en")
+    assert any("WEISS" in issue for issue in issues)
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("name", ["荷花巷", "朋友"])
+def test_preset_score_restrictions_apply_to_place_mentions_and_generic_words(limited, name):
+    story = "周谨在荷花巷等候。林岚给他看了相册。"
+    reply = _menu("在报馆公开相册", {"knowledge": 1, "relationships": {name: 2}}, "把相册交到馆藏室")
+    with round_settings(), round_transport(reply) as (_, args, tracker, requests, _):
+        set_feature("daily_choice_payoff", limited)
+        state = args["player_state"]
+        state["relationships"] = {"周谨": 0, name: 10}
+        settings = {"relationships": {"key_people": [{"name": "周谨", "role": "同窗"}]}}
+        event = args["option_generator"].generate_options_only(
+            story, state, settings, generation_tracker=tracker, allow_contextual_fallback=False,
+        )
+        prompt = requests[0]["messages"][-1]["content"]
+        roster = prompt.split("【可用人物列表】\n", 1)[1].splitlines()[0]
+        assert (name in roster) == (not limited)
+        assert "周谨" in roster and len(requests) == 1
+        assert event.options[0].effects == (
+            {"knowledge": 1} if limited else {"knowledge": 1, "relationships": {name: 2}}
+        )
 
 
 @pytest.mark.parametrize(

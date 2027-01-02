@@ -122,16 +122,18 @@ def _is_generic_option(text: str, language: str) -> bool:
 
 def unverified_relationship_names(
     scores: dict[str, int], story: str, available_people: list[str], language: str,
+    *, legacy_final: bool = False,
 ) -> list[str]:
-    """Use the same evidence for repair, screening and final validation."""
-    normalized = story.casefold()
+    """Keep the historical lowercase comparison at the final validation boundary."""
+    normalize = str.lower if legacy_final else str.casefold
+    normalized = normalize(story)
     return [
         name
         for name in scores
         if name not in available_people
         and name not in GENERIC_CHARACTER_NAMES
         and (
-            name.casefold() not in normalized
+            normalize(name) not in normalized
             or QuickValidator.only_embedded_title(name, story, language, available_people)
         )
     ]
@@ -331,10 +333,11 @@ class OptionGenerator:
                         repair_recommendation=recovery is not None,
                     )
                     if daily_mode and effect_check is not None:
-                        parsed_options = effect_check.prepare_daily_options(parsed_options, player_state)
-                    if recovery is not None:
-                        if not daily_mode:
-                            self.normalize_option_relationships(parsed_options, character_settings)
+                        parsed_options = effect_check.prepare_daily_options(
+                            parsed_options, player_state, screen_all=recovery is not None,
+                        )
+                    elif recovery is not None:
+                        self.normalize_option_relationships(parsed_options, character_settings)
                         parsed_options = recovery.screen(parsed_options)
                     if daily_mode and len(retained_options) == display_budget.option_count:
                         flags = [
@@ -544,7 +547,12 @@ class OptionGenerator:
                 if repair_recommendation and not isinstance(raw_option.get("likely_choice"), bool):
                     raw_option.pop("likely_choice", None)
             try:
-                parsed.append(EventOption(**raw_option))
+                candidate = EventOption(**raw_option)
+                # An explicitly neutral action is valid on the original menu
+                # path. A supplied score that failed parsing is not neutral.
+                if daily_mode and not candidate.effects and raw_option.get("effects") and not repair_recommendation:
+                    continue
+                parsed.append(candidate)
             except Exception as exc:
                 logger.warning("Ignoring malformed option candidate error_type=%s", type(exc).__name__)
         return parsed
@@ -1102,6 +1110,7 @@ class OptionGenerator:
             for i, option in enumerate(event.options):
                 for name in unverified_relationship_names(
                     option.effects.get("relationships", {}), story_description or "", available_people, language,
+                    legacy_final=True,
                 ):
                     issues.append(
                         f"选项{i+1}中人物「{name}」不在可用人物列表中"
