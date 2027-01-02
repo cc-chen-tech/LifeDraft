@@ -36,6 +36,7 @@ import { historyReadingContext, historyStoryText } from "@/hooks/game/useHistory
 import { useDelayedLoading } from "@/hooks/useDelayedLoading";
 import { useGameIdFromUrl } from "@/hooks/useGameIdFromUrl";
 import { useDailyTransition } from "@/hooks/game/useDailyTransition";
+import { useSleepMode } from "@/hooks/game/useSleepMode";
 import { INITIAL_DAILY_GENERATION_COMMAND, isCompleteClientEvent } from "@/hooks/game/dailyGenerationCommand";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
@@ -99,7 +100,6 @@ export default function PlayPage() {
     options,
     summaryText,
     roundSummary,
-    isSaving,
     saveToast,
     regenerateToast,
     regenerationFailure,
@@ -129,7 +129,6 @@ export default function PlayPage() {
     handleCustomChoice,
     handleContinueAfterSummary,
     handleContinueToNextRound,
-    handleSave,
     handleRegenerate,
     handleDailyStoryAction,
     generateEvent,
@@ -201,13 +200,6 @@ export default function PlayPage() {
   );
   const reviewFailure = sceneFailure?.referenceId === referenceId ? sceneFailure : undefined;
   const roundSceneError = reviewFailure?.message || sceneError;
-  const dailyTransition = useDailyTransition({
-    isDailyTimeline,
-    hasCurrentOptions: Boolean(currentEvent?.options?.length),
-    phase,
-    storyText,
-    playerState,
-  });
   const isCurrentStoryBusy = phase === "loading" || phase === "generating" || phase === "choosing";
   const isUnifiedGameplayFailure =
     phase === "error" && gameplayTransport === "failed";
@@ -219,6 +211,19 @@ export default function PlayPage() {
     dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" ||
     (phase === "options" && missingChoiceSource)
   );
+  const sleepMode = useSleepMode({
+    gameId, dayIndex, branch: playerState?.save_branch, event: currentEvent, phase,
+    blocked: !isDailyTimeline || isViewingHistory || showStoryConflict || Boolean(playerState?.timeline?.game_over),
+    onChoice: index => { void handleChoice(index, false, "sleep"); },
+  });
+  const dailyTransition = useDailyTransition({
+    isDailyTimeline,
+    hasCurrentOptions: Boolean(currentEvent?.options?.length),
+    sleepMode: sleepMode.days !== null,
+    phase,
+    storyText,
+    playerState,
+  });
   const transition = !isViewingHistory && !showStoryConflict ? dailyTransition.active : null;
   useLayoutEffect(() => {
     if (transition?.nextDate) return storyAudio.warmInputs(transition.nextDate);
@@ -573,11 +578,6 @@ export default function PlayPage() {
     if (showHistory) setShowHistory(false);
   }, [closeAssistantAndSound, setShowHistory, showHistory]);
 
-  const handleCoordinatedSave = useCallback(() => {
-    closeAssistantAndSound();
-    handleSave();
-  }, [closeAssistantAndSound, handleSave]);
-
   const handleCoordinatedRegenerate = useCallback(() => {
     closeAssistantAndSound();
     void (handleDailyStoryAction || handleRegenerate)();
@@ -596,7 +596,6 @@ export default function PlayPage() {
   // Keep the memoized reading frame stable while the story stream updates.
   const toolsProps = useMemo(
     () => ({
-      isSaving,
       isStoryBusy: shouldRenderGameplayLoading || Boolean(dailyTransition.active),
       isViewingHistory,
       constraintLevel,
@@ -606,7 +605,6 @@ export default function PlayPage() {
       rewriteDisabled: storyRewriteDisabled,
       rewriteDisabledReason: storyRewriteDisabledReason,
       enableSceneImage,
-      onSave: handleCoordinatedSave,
       onOpenHistory: handleOpenHistoryPanel,
       onOpenCollection: handleOpenCollection,
       onOpenChat: handleOpenChat,
@@ -624,7 +622,6 @@ export default function PlayPage() {
       isDailyTimeline,
     }),
     [
-      isSaving,
       shouldRenderGameplayLoading,
       dailyTransition.active,
       isViewingHistory,
@@ -635,7 +632,6 @@ export default function PlayPage() {
       storyRewriteDisabled,
       storyRewriteDisabledReason,
       enableSceneImage,
-      handleCoordinatedSave,
       handleOpenHistoryPanel,
       handleOpenCollection,
       handleOpenChat,
@@ -991,6 +987,7 @@ export default function PlayPage() {
           <StoryListeningExperience
             audioSession={storyAudio}
             key={dailyKey}
+            sleepMode={sleepMode}
             deferPlayback={Boolean(transition)}
             provisional={!confirmed}
             context={{
@@ -1100,11 +1097,9 @@ export default function PlayPage() {
       {/* Chat bar */}
       {!dailyTransition.active && <ChatBar
         gameId={gameId}
-        onSave={handleCoordinatedSave}
         onRegenerate={handleCoordinatedRegenerate}
         storyText={storyText}
         onRewriteComplete={handleRewriteComplete}
-        isSaving={isSaving}
         isStoryBusy={
           shouldRenderGameplayLoading || collectionPanelOpen || historyPanelOpen
         }

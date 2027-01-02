@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, StrictBool
 
 from src.game.daily_chapter_length import DailyChapterLength
 from src.services.narration_controls import SpeechControls
@@ -269,6 +269,7 @@ class PresetInfo(BaseModel):
 
 class MakeChoiceRequest(BaseModel):
     option_index: int = Field(..., ge=0)
+    sleep_mode: StrictBool = False
     event_id: Optional[str] = None
     revision: Optional[int] = Field(default=None, ge=1)
 
@@ -311,6 +312,7 @@ class ChoiceResultResponse(BaseModel):
 
 
 class VoiceReadingSettingsResponse(BaseModel):
+    sleep_mode_available: bool = False
     speech_controls: SpeechControls = Field(default_factory=SpeechControls)
     member_required: bool = True
     enabled: bool = False

@@ -2898,6 +2898,11 @@ export interface components {
         MakeChoiceRequest: {
             /** Option Index */
             option_index: number;
+            /**
+             * Sleep Mode
+             * @default false
+             */
+            sleep_mode: boolean;
             /** Event Id */
             event_id?: string | null;
             /** Revision */
@@ -4008,6 +4013,11 @@ export interface components {
         };
         /** VoiceReadingSettingsResponse */
         VoiceReadingSettingsResponse: {
+            /**
+             * Sleep Mode Available
+             * @default false
+             */
+            sleep_mode_available: boolean;
             speech_controls?: components["schemas"]["SpeechControls"];
             /**
              * Member Required

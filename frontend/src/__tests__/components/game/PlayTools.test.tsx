@@ -9,7 +9,6 @@ import {
 
 function createProps(overrides: Partial<PlayToolsProps> = {}): PlayToolsProps {
   return {
-    isSaving: false,
     isStoryBusy: false,
     isViewingHistory: false,
     constraintLevel: "expert",
@@ -29,7 +28,6 @@ function createProps(overrides: Partial<PlayToolsProps> = {}): PlayToolsProps {
     narrativeStylesLoading: false,
     rewriteDisabled: false,
     enableSceneImage: true,
-    onSave: jest.fn(),
     onOpenHistory: jest.fn(),
     onOpenCollection: jest.fn(),
     onOpenChat: jest.fn(),
@@ -57,7 +55,7 @@ describe("PlayTools", () => {
     expect(onShare).toHaveBeenCalledTimes(1);
   });
 
-  it("offers one desktop tools trigger and four mobile shortcuts backed by one modal sheet", async () => {
+  it("offers one desktop tools trigger and three mobile shortcuts backed by one modal sheet", async () => {
     const user = userEvent.setup();
     const props = createProps();
     render(<PlayTools {...props} />);
@@ -66,18 +64,15 @@ describe("PlayTools", () => {
     expect(desktopTrigger).toHaveClass("hidden", "md:inline-flex", "min-h-11");
 
     const dock = screen.getByRole("navigation", { name: "游戏快捷工具" });
-    expect(within(dock).getAllByRole("button")).toHaveLength(4);
-    expect(within(dock).getByRole("button", { name: "保存" })).toBeInTheDocument();
+    expect(within(dock).getAllByRole("button")).toHaveLength(3);
+    expect(within(dock).queryByRole("button", { name: "保存" })).not.toBeInTheDocument();
     expect(within(dock).getByRole("button", { name: "历史" })).toBeInTheDocument();
     expect(within(dock).getByRole("button", { name: "收集" })).toBeInTheDocument();
-
-    await user.click(within(dock).getByRole("button", { name: "保存" }));
-    expect(props.onSave).toHaveBeenCalledTimes(1);
 
     await user.click(within(dock).getByRole("button", { name: "更多" }));
     const sheet = screen.getByRole("dialog", { name: "游戏工具" });
     expect(screen.getAllByRole("dialog", { name: "游戏工具" })).toHaveLength(1);
-    expect(within(sheet).getByRole("button", { name: "保存游戏" })).toBeInTheDocument();
+    expect(within(sheet).queryByRole("button", { name: "保存游戏" })).not.toBeInTheDocument();
     expect(within(sheet).getByRole("button", { name: "打开历史回顾" })).toBeInTheDocument();
     expect(within(sheet).getByRole("button", { name: "打开收集" })).toBeInTheDocument();
     expect(within(sheet).getByRole("button", { name: "打开剧情助手" })).toBeInTheDocument();
@@ -87,16 +82,6 @@ describe("PlayTools", () => {
     expect(within(sheet).queryByRole("button", { name: "打开声音" })).not.toBeInTheDocument();
     expect(within(sheet).getByRole("button", { name: "返回首页" })).toBeInTheDocument();
     expect(props.onRequestNarrativeStyles).not.toHaveBeenCalled();
-  });
-
-  it("shows the mobile save action as busy while preserving its disabled guard", () => {
-    render(<PlayTools {...createProps({ isSaving: true })} />);
-
-    const save = within(
-      screen.getByRole("navigation", { name: "游戏快捷工具" }),
-    ).getByRole("button", { name: "保存中" });
-    expect(save).toBeDisabled();
-    expect(save).toHaveAttribute("aria-busy", "true");
   });
 
   it("keeps quality, real narrative styles, and scene-image state controlled by props", async () => {
@@ -238,18 +223,16 @@ describe("PlayTools", () => {
     expect(within(sheet).getByRole("button", { name: "重新生成当前故事" })).toBeDisabled();
   });
 
-  it("keeps save available while story generation is busy", async () => {
+  it("keeps history available while story generation is busy", async () => {
     const user = userEvent.setup();
     const props = createProps({ isStoryBusy: true });
     render(<PlayTools {...props} />);
 
     await user.click(screen.getByRole("button", { name: "打开工具" }));
     const sheet = screen.getByRole("dialog", { name: "游戏工具" });
-    const save = within(sheet).getByRole("button", { name: "保存游戏" });
-
-    expect(save).toBeEnabled();
-    await user.click(save);
-    expect(props.onSave).toHaveBeenCalledTimes(1);
+    expect(within(sheet).queryByRole("button", { name: "保存游戏" })).not.toBeInTheDocument();
+    await user.click(within(sheet).getByRole("button", { name: "打开历史回顾" }));
+    expect(props.onOpenHistory).toHaveBeenCalledTimes(1);
   });
 
   it("closes the tools sheet before opening another panel", async () => {
@@ -272,7 +255,6 @@ describe("PlayTools", () => {
         });
       });
     const props = createProps({
-      onSave: observe("save"),
       onOpenHistory: observe("history"),
       onOpenCollection: observe("collection"),
       onOpenChat: observe("chat"),
@@ -282,7 +264,6 @@ describe("PlayTools", () => {
     render(<PlayTools {...props} />);
 
     for (const [label, action] of [
-      ["保存游戏", "save"],
       ["打开历史回顾", "history"],
       ["打开收集", "collection"],
       ["打开剧情助手", "chat"],
@@ -303,7 +284,6 @@ describe("PlayTools", () => {
       });
     }
 
-    expect(props.onSave).toHaveBeenCalledTimes(1);
     expect(props.onOpenHistory).toHaveBeenCalledTimes(1);
     expect(props.onOpenCollection).toHaveBeenCalledTimes(1);
     expect(props.onOpenChat).toHaveBeenCalledTimes(1);

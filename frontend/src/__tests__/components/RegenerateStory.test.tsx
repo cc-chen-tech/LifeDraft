@@ -45,7 +45,6 @@ describe('ChatBar 内联改写测试', () => {
     render(
       <ChatBar
         gameId={1}
-        onSave={jest.fn()}
         onRegenerate={jest.fn()}
         storyText="Original story"
         onRewriteComplete={mockOnRewriteComplete}
@@ -127,9 +126,7 @@ describe('ChatBar 重新生成测试', () => {
     render(
       <ChatBar
         gameId={1}
-        onSave={jest.fn()}
         onRegenerate={mockOnRegenerate}
-        isSaving={false}
       />
     );
 

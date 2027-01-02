@@ -7779,6 +7779,11 @@
             "minimum": 0.0,
             "title": "Option Index"
           },
+          "sleep_mode": {
+            "type": "boolean",
+            "title": "Sleep Mode",
+            "default": false
+          },
           "event_id": {
             "anyOf": [
               {
@@ -10722,6 +10727,11 @@
       },
       "VoiceReadingSettingsResponse": {
         "properties": {
+          "sleep_mode_available": {
+            "type": "boolean",
+            "title": "Sleep Mode Available",
+            "default": false
+          },
           "speech_controls": {
             "$ref": "#/components/schemas/SpeechControls"
           },

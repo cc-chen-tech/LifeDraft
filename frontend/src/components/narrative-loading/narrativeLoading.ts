@@ -99,6 +99,13 @@ export function resolveNarrativeLoadingCopy({
   const retryProgress = normalizedPhase?.match(/^retry:(\d+)\/(\d+)$/);
   const resolvedTransport = transport ?? "active";
   if (context === "gameplay" && operation === "choice" && resolvedTransport === "failed") {
+    if (normalizedPhase === "sleep_mode_unavailable") {
+      return {
+        title: "睡眠模式已关闭",
+        status: "当前账号已无睡眠模式权限。这次没有代你选择，可以返回手动选择。",
+        actionLabel: "返回选项",
+      };
+    }
     if (normalizedPhase === "choice_not_committed") {
       return {
         title: "这次选择没有保存",

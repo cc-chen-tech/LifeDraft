@@ -150,7 +150,6 @@ export function PlayExperienceFixture({
       progress={null}
       isViewingHistory={isViewingHistory}
       toolsProps={{
-        isSaving: false,
         isStoryBusy: isLoading,
         isViewingHistory,
         constraintLevel,
@@ -170,7 +169,6 @@ export function PlayExperienceFixture({
             ? "故事完成后再改写"
             : undefined,
         enableSceneImage,
-        onSave: () => recordAction("dock:save"),
         onOpenHistory: () => recordAction("dock:history"),
         onOpenCollection: () => recordAction("dock:collection"),
         onOpenChat: () => recordAction("tools:chat"),

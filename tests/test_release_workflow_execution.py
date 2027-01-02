@@ -1,6 +1,7 @@
 """Execute release gate JavaScript against controlled GitHub API responses."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -9,6 +10,28 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("accounts", ["", "READER01,READER02"])
+def test_production_applies_and_revokes_only_sleep_mode_members(tmp_path, accounts):
+    deploy = _release_workflow("deploy-production.yml")["jobs"]["deploy"]
+    step = next(s for s in deploy["steps"] if s["name"] == "Deploy via Docker Compose")
+    # Run the deployed .env writer without invoking SSH or any deploy commands.
+    script = step["run"].split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    env = {key: "test" for key in (
+        "MINIMAX_API_KEY", "STORY_TTS_PROVIDER", "MINIMAX_TTS_MODEL", "STORY_TTS_AUTO_READ_DEFAULT_ENABLED",
+        "ENABLE_DAILY_TIMELINE_V2", "ENABLE_DAILY_WORLD_PROJECTION_V1", "MINIMAX_TIMEOUT_SECONDS",
+        "IMAGE_API_KEY", "IMAGE_API_BASE_URL", "IMAGE_MODEL", "TEXT_TO_IMAGE_MODELS", "IMAGE_EDIT_MODELS",
+    )}
+    env["PATH"] = os.environ["PATH"]
+    env["STORY_SLEEP_MEMBER_PUBLIC_IDS"] = accounts
+    path = tmp_path / ".env"
+    path.write_text("STORY_SLEEP_MEMBER_PUBLIC_IDS=PREVIOUS\nSTORY_VIDEO_MEMBER_PUBLIC_IDS=VIDEO001\n")
+    subprocess.run(["python3", "-c", script], cwd=tmp_path, env=env, check=True, timeout=10)
+    rows = path.read_text().splitlines()
+    assert f"STORY_SLEEP_MEMBER_PUBLIC_IDS={accounts}" in rows
+    assert "STORY_SLEEP_MEMBER_PUBLIC_IDS=PREVIOUS" not in rows
+    assert "STORY_VIDEO_MEMBER_PUBLIC_IDS=VIDEO001" in rows
 
 
 @pytest.mark.parametrize(

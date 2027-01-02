@@ -48,7 +48,6 @@ function setupDefaultState() {
 
 describe('ChatBar', () => {
   let storeSpy: StoreSpy;
-  const mockOnSave = jest.fn();
   const mockOnRegenerate = jest.fn();
 
   beforeEach(() => {
@@ -67,7 +66,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -82,7 +80,6 @@ describe('ChatBar', () => {
       const { container } = render(
         <ChatBar
           gameId={null}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -94,7 +91,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Test story"
         />
@@ -111,7 +107,6 @@ describe('ChatBar', () => {
       const { rerender } = render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
         />
@@ -132,7 +127,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
           isStoryBusy
@@ -148,7 +142,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
         />
@@ -166,7 +159,6 @@ describe('ChatBar', () => {
       const { rerender } = render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Current story"
         />
@@ -183,7 +175,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Current story"
           isViewingHistory
@@ -199,7 +190,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Current story"
         />
@@ -222,7 +212,6 @@ describe('ChatBar', () => {
       const { rerender } = render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
         />
@@ -234,7 +223,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
           isStoryBusy
@@ -246,7 +234,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Partial streamed story"
         />
@@ -267,7 +254,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Test story"
         />
@@ -290,7 +276,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="原始故事。"
         />
@@ -336,7 +321,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="原始故事。"
           onRewriteComplete={onRewriteComplete}
@@ -374,7 +358,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Test story"
         />
@@ -402,7 +385,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           storyText="Test story"
         />
@@ -431,7 +413,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -446,7 +427,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -462,7 +442,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -486,7 +465,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -524,7 +502,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -565,7 +542,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -585,7 +561,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -614,7 +589,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -639,7 +613,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -662,7 +635,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -685,7 +657,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -708,7 +679,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -729,7 +699,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -760,7 +729,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -788,7 +756,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -816,7 +783,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -837,7 +803,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -858,7 +823,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -879,7 +843,6 @@ describe('ChatBar', () => {
       render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
         />
       );
@@ -895,7 +858,6 @@ describe('ChatBar', () => {
       const { rerender } = render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
         />
@@ -906,7 +868,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 1, action: 'chat' }}
@@ -922,7 +883,6 @@ describe('ChatBar', () => {
         <ChatBar
           gameId={1}
           storyText="保留在常驻助手里的故事"
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 1, action: 'chat' }}
@@ -954,7 +914,6 @@ describe('ChatBar', () => {
         <ChatBar
           gameId={1}
           storyText="保留在常驻助手里的故事"
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 1, action: 'rewrite' }}
@@ -1413,7 +1372,6 @@ describe('ChatBar', () => {
         <ChatBar
           gameId={1}
           storyText="保留在常驻助手里的故事"
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 1, action: 'rewrite' }}
@@ -1426,7 +1384,6 @@ describe('ChatBar', () => {
         <ChatBar
           gameId={1}
           storyText="保留在常驻助手里的故事"
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 2, action: 'summary' }}
@@ -1451,7 +1408,6 @@ describe('ChatBar', () => {
       const { rerender } = render(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           isStoryBusy
           showLauncher={false}
@@ -1464,7 +1420,6 @@ describe('ChatBar', () => {
       rerender(
         <ChatBar
           gameId={1}
-          onSave={mockOnSave}
           onRegenerate={mockOnRegenerate}
           showLauncher={false}
           command={{ id: 2, action: 'chat' }}

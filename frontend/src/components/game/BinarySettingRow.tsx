@@ -10,6 +10,7 @@ interface BinarySettingRowProps {
   stateLabel?: string;
   onChange: ChangeEventHandler<HTMLInputElement>;
   icon?: ReactNode;
+  badge?: ReactNode;
   className?: string;
 }
 
@@ -21,6 +22,7 @@ export function BinarySettingRow({
   stateLabel = checked ? "已开启" : "已关闭",
   onChange,
   icon,
+  badge,
   className,
 }: BinarySettingRowProps) {
   const descriptionId = useId();
@@ -49,7 +51,7 @@ export function BinarySettingRow({
         {icon}
         <span className="min-w-0">
           <span className="block font-medium text-[var(--text-primary)]">
-            {label}
+            {label}{badge}
           </span>
           <span id={descriptionId} className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
             {stateLabel} · {description}

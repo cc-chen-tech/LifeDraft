@@ -170,38 +170,26 @@ test.describe('Stability E2E', () => {
     await expect(collectionPanel.getByRole('tab', { name: /人物.*\(/ })).toBeVisible();
   });
 
-  test('game save from the play tools succeeds', async ({ page, context }) => {
-    await ensureActiveGame(page, context, { player_name: '保存稳定性测试角色' });
-
-    // 记录保存请求的响应
-    let saveRequestSent = false;
-    let saveResponseStatus = 0;
-
-    page.on('response', (response) => {
-      if (response.url().includes('/save')) {
-        saveRequestSent = true;
-        saveResponseStatus = response.status();
-      }
-    });
-
-    await page.goto(`${BASE_URL}/play`);
-    await page.waitForLoadState('domcontentloaded');
-
+  test('the current chapter persists across reload without a save action', async ({ page, context }) => {
+    const gameId = await ensureActiveGame(page, context, { player_name: '自动存档测试角色' });
+    await page.goto(`${BASE_URL}/play?gameId=${gameId}`);
+    const options = page.getByTestId('story-listening-experience').locator('[data-slot="choice-branch-row"]');
+    await expect(options.first()).toBeEnabled({ timeout: 90_000 });
+    const before = await options.allTextContents();
     const tools = await openPlayTools(page);
-    const saveResponsePromise = page.waitForResponse(response =>
-      /\/api\/games\/\d+\/save$/.test(response.url()) &&
-      response.request().method() === 'POST'
+    await expect(tools.getByRole('button', { name: '保存游戏', exact: true })).toHaveCount(0);
+
+    const restored = page.waitForResponse(response =>
+      new URL(response.url()).pathname === `/api/games/${gameId}` && response.request().method() === 'GET'
     );
-    await tools.getByRole('button', { name: '保存游戏', exact: true }).click();
-    const saveResponse = await saveResponsePromise;
-
-    expect(saveRequestSent).toBe(true);
-    expect([200, 201, 400, 422]).toContain(saveResponseStatus);
-    expect(saveResponse.ok()).toBeTruthy();
-
-    // 页面不应该崩溃
-    const bodyContent = page.locator('body');
-    await expect(bodyContent).toBeVisible();
+    await page.reload();
+    const { current_event: event } = await (await restored).json();
+    expect(event.event_description.trim()).not.toBe('');
+    expect(event.options).toHaveLength(before.length);
+    await expect(options).toHaveText(before);
+    for (const [index, option] of event.options.entries()) {
+      await expect(options.nth(index)).toContainText(option.text);
+    }
   });
 
   test('multiple tab sessions coexist', async ({ context }) => {

@@ -46,6 +46,8 @@ import type {
 import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
+import { SleepModeSetting } from "./SleepModeSetting";
+import type { SleepDays, SleepMode } from "@/hooks/game/useSleepMode";
 import { OptionCards } from "./OptionCards";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { createStoryAudioSession, playStoryAudio, StoryAudioBuffer, type StoryAudioSession } from "./StoryAudioBuffer";
@@ -79,6 +81,7 @@ interface StoryListeningExperienceProps {
   storyText: string;
   options: EventOption[];
   onSelectChoice: (index: number) => void | Promise<void>;
+  sleepMode?: SleepMode;
   media?: ReactNode;
   historyNavigation?: HistoryChapterNavigation;
   audioSession?: StoryAudioSession;
@@ -172,6 +175,7 @@ function StoryListeningSession({
   storyText,
   options,
   onSelectChoice,
+  sleepMode,
   media,
   historyNavigation,
   audioSession,
@@ -270,6 +274,13 @@ function StoryListeningSession({
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [speed, setSpeed] = useState(1);
   const [autoRead, setAutoRead] = useState(audioSession.autoRead);
+  const [sleepAvailable, setSleepAvailable] = useState(false);
+  const sleeping = sleepAvailable && sleepMode?.days != null;
+  const restoreSleep = useEffectEvent((available: boolean) => {
+    setSleepAvailable(available);
+    if (!available && sleepMode?.days) sleepMode.onChange(null);
+    return available && sleepMode?.days != null;
+  });
   const [autoReadSave, setAutoReadSave] = useState(audioSession.latestSave);
   const [autoReadSaveFailed, setAutoReadSaveFailed] = useState(false);
   useEffect(() => {
@@ -312,6 +323,11 @@ function StoryListeningSession({
   // A retry may regenerate the preceding scene before the missing paragraph.
   const [endedSceneSource, setEndedSceneSource] = useState<string | null>(null);
   const queueAdvancePending = endedSceneSource !== null;
+  useEffect(() => {
+    if (sleepMode?.days && (status === "failed" || networkRetryRequired || (providerFailed && !browserFallback))) {
+      sleepMode.onChange(null);
+    }
+  }, [sleepMode, status, networkRetryRequired, providerFailed, browserFallback]);
 
   const currentSegment = segments.find(
     (segment) => segment.paragraph_index === activeParagraph,
@@ -579,9 +595,11 @@ function StoryListeningSession({
       setSpeechControls(settings.speech_controls);
       setSpeed(rate);
       const enabled = restoreAutoRead(settings.auto_read_enabled);
+      const continueSleep = restoreSleep(settings.sleep_mode_available === true);
       setAutoRead(enabled);
       autoReadRef.current = enabled;
-      autoPlayRequestedRef.current = requestedParagraphRef.current !== null || (enabled && !focusLostRef.current);
+      autoPlayRequestedRef.current = requestedParagraphRef.current !== null ||
+        ((enabled || continueSleep) && !focusLostRef.current);
       setCast(savedCast);
       setCastGame(context.game_id);
       setCastError("");
@@ -625,7 +643,20 @@ function StoryListeningSession({
     if (hasChoices && choiceSheet === "waiting") setChoiceSheet("open");
   };
 
-  const notifyChapterComplete = useEffectEvent(() => {
+  const notifyChapterComplete = useEffectEvent((played: boolean) => {
+    if (sleeping && sleepMode) {
+      if (chapterCompletionNotifiedRef.current) return;
+      chapterCompletionNotifiedRef.current = true;
+      if (played && hasChoices && !provisional && !deferPlayback && choiceSheet !== "open") {
+        if (sleepMode.advance()) {
+          generationRef.current += 1;
+          pollControllerRef.current?.abort();
+          return;
+        }
+      } else {
+        sleepMode.onChange(null);
+      }
+    }
     revealChoices();
     if (!autoReadRef.current || chapterCompletionNotifiedRef.current) return;
     chapterCompletionNotifiedRef.current = true;
@@ -993,8 +1024,10 @@ function StoryListeningSession({
       .getVoices()
       .find((voice) => voice.lang.toLowerCase().startsWith("zh"));
     if (chineseVoice) utterance.voice = chineseVoice;
+    let started = false;
     utterance.onstart = () => {
       if (generation !== playbackGenerationRef.current) return;
+      started = true;
       claimFocus();
       setActiveParagraph(paragraphIndex);
       activeParagraphRef.current = paragraphIndex;
@@ -1014,7 +1047,7 @@ function StoryListeningSession({
       if (restoreProviderRef.current) {
         restoreProviderRef.current = false;
         restoreProvider(paragraphIndex + 1);
-        if (paragraphIndex === paragraphs.length - 1) notifyChapterComplete();
+        if (paragraphIndex === paragraphs.length - 1) notifyChapterComplete(started);
         return;
       }
       if (paragraphIndex < paragraphs.length - 1 && autoPlayRequestedRef.current) {
@@ -1029,7 +1062,7 @@ function StoryListeningSession({
       finalSegmentEndedRef.current = chapterComplete;
       setPositionMs(duration);
       setStatus("ready");
-      if (paragraphIndex === paragraphs.length - 1) notifyChapterComplete();
+      if (paragraphIndex === paragraphs.length - 1) notifyChapterComplete(started);
     };
     utterance.onerror = (event) => {
       if (generation !== playbackGenerationRef.current) return;
@@ -1130,6 +1163,7 @@ function StoryListeningSession({
       } else {
         setErrorMessage("朗读未能开始，请点播放重试");
       }
+      if (sleepAvailable) sleepMode?.onChange(null);
     });
   };
 
@@ -1318,6 +1352,9 @@ function StoryListeningSession({
     clearRecoveryWatchdog();
     metadataSeekRef.current = null;
     recordAudioDiagnostic("ended");
+    const playing = playingAudioRef.current;
+    const played = playing?.audio === audio && playing.source === source &&
+      playing.generation === playbackGenerationRef.current;
     playRequestRef.current = null;
     playingAudioRef.current = null;
     playbackGenerationRef.current += 1;
@@ -1349,7 +1386,7 @@ function StoryListeningSession({
     setActiveParagraph(finalIndex);
     setPositionMs(duration);
     persistProgress(finalIndex, duration, true, true);
-    notifyChapterComplete();
+    notifyChapterComplete(played);
   };
 
   const preserveMediaPosition = (audio: HTMLAudioElement) => {
@@ -1670,6 +1707,7 @@ function StoryListeningSession({
   };
 
   const handleSeek = (target: number) => {
+    if (sleeping && target >= totalDurationMs) sleepMode?.onChange(null);
     const segment = segments.find((candidate, index) => {
       const startMs = (sceneQueueMode ? undefined : candidate.start_ms)
         ?? segments
@@ -1801,13 +1839,31 @@ function StoryListeningSession({
     autoReadRef.current = value;
     // A preference for future chapters must not cancel a buffered resume
     // or override an explicit pause on the current one.
-    if (!audioRef.current && !browserFallback) autoPlayRequestedRef.current = value;
+    if (!audioRef.current && !browserFallback && !sleeping) autoPlayRequestedRef.current = value;
     const save = () => api.voice_reading.updateSettings({ auto_read_enabled: value });
     setAutoReadSave(audioSession.saveAutoRead(value, save));
     if (value) audioSession.prepare();
   };
 
+  const handleSleepChange = (days: SleepDays | null) => {
+    if (!sleepMode || !sleepAvailable) return;
+    sleepMode.onChange(days);
+    if (!days || sleeping) return;
+    chapterCompletionNotifiedRef.current = false;
+    setChoiceSheet("waiting");
+    stopPreview();
+    if (status === "paused" || status === "playing" || reconnecting) return;
+    if (audioRef.current || browserFallback) {
+      handlePrimaryAction();
+    } else {
+      // Use this gesture to authorize future audio even if TTS is still preparing.
+      audioSession.prepare("manual");
+      autoPlayRequestedRef.current = true;
+    }
+  };
+
   const handleChoice = (index: number) => {
+    sleepMode?.onChange(null);
     const audio = audioRef.current;
     const position = audio && !finalSegmentEndedRef.current ? currentProgress(audio) : null;
     cancelActivePlayback();
@@ -2091,6 +2147,10 @@ function StoryListeningSession({
                   </label>
                   <BinarySettingRow label="下一章自动播放" description="选完剧情后自动朗读下一章，回顾时连续播放"
                     checked={autoRead} onChange={handleAutoReadChange} />
+                  {sleepMode && hasChoices && !provisional && (
+                    <SleepModeSetting available={sleepAvailable} loaded={settingsLoaded}
+                      days={sleeping ? sleepMode.days : null} onChange={handleSleepChange} />
+                  )}
                   {settingsOpen && autoReadWarning}
                 </SheetContent>
               </Sheet>
@@ -2154,8 +2214,11 @@ function StoryListeningSession({
             <BookOpenText aria-hidden="true" />{transcriptOpen ? "收起故事正文" : "查看故事正文"}
           </Button>
           {hasChoices && (
-            <Sheet open={choiceSheet === "open" && !settingsOpen}
-              onOpenChange={(open) => setChoiceSheet(open ? "open" : "dismissed")}>
+              <Sheet open={choiceSheet === "open" && !settingsOpen}
+              onOpenChange={(open) => {
+                if (open && sleeping && status === "playing") handlePrimaryAction();
+                setChoiceSheet(open ? "open" : "dismissed");
+              }}>
               <SheetTrigger asChild>
                 <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
                   查看选项<ChevronRight aria-hidden="true" />
@@ -2181,7 +2244,7 @@ function StoryListeningSession({
           characterIndex={locateCharacter(positionMs / cueScale)}
           playback={status === "playing" || status === "paused" ? status : "idle"}
           open={transcriptOpen} onListen={chooseParagraph}
-          onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
+          onReadingEnd={hasChoices && !sleeping && choiceSheet === "waiting" ? revealChoices : undefined} />
 
         {hasChoices ? (
           <section aria-label="故事选择" className={cn(

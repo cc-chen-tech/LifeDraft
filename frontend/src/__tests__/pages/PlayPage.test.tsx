@@ -616,21 +616,10 @@ describe('PlayPage', () => {
   });
 
   describe('Save functionality', () => {
-    it('keeps a persistent mobile save shortcut available outside the chat bar', async () => {
-      const user = userEvent.setup();
-      const handleSave = jest.fn();
-      const originalHook = jest.requireMock('@/hooks/usePlayGame');
-      originalHook.usePlayGame = () => ({
-        ...mockUsePlayGame,
-        handleSave,
-      });
-
+    it('uses automatic saves without a manual shortcut or chat launcher', () => {
       render(<PlayPage />);
-
       expect(screen.queryByTestId('chat-bar-launcher')).not.toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: '保存' }));
-
-      expect(handleSave).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('button', { name: '保存' })).not.toBeInTheDocument();
     });
 
     it('shows save success toast', () => {
@@ -1244,18 +1233,12 @@ describe('PlayPage', () => {
       expect(mockRouter.push).toHaveBeenCalledWith('/');
     });
 
-    it('shows the tools save action as busy while saving', async () => {
+    it('omits manual saving from the game tools', async () => {
       const user = userEvent.setup();
-      const originalHook = jest.requireMock('@/hooks/usePlayGame');
-      originalHook.usePlayGame = () => ({
-        ...mockUsePlayGame,
-        isSaving: true,
-      });
-      
       render(<PlayPage />);
       await user.click(screen.getByRole('button', { name: '打开工具' }));
-      expect(screen.getByRole('button', { name: '保存游戏' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: '保存游戏' })).toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByRole('dialog', { name: '游戏工具' })).toBeVisible();
+      expect(screen.queryByRole('button', { name: '保存游戏' })).not.toBeInTheDocument();
     });
 
     it('keeps scene illustration inside the single tools sheet', async () => {
@@ -2034,22 +2017,19 @@ describe('PlayPage', () => {
     });
 
 
-    it.each([
-      ['保存', 'handleSave'],
-      ['历史', 'handleOpenHistory'],
-    ] as const)('closes the assistant before the mobile %s action', async (label, handlerName) => {
+    it('closes the assistant before opening mobile history', async () => {
       const user = userEvent.setup();
       const handler = jest.fn();
       const originalHook = jest.requireMock('@/hooks/usePlayGame');
       originalHook.usePlayGame = () => ({
         ...mockUsePlayGame,
-        [handlerName]: handler,
+        handleOpenHistory: handler,
       });
 
       render(<PlayPage />);
       await user.click(screen.getByRole('button', { name: '打开工具' }));
       await user.click(screen.getByRole('button', { name: '打开剧情助手' }));
-      await user.click(screen.getByRole('button', { name: label }));
+      await user.click(screen.getByRole('button', { name: '历史' }));
 
       expect(handler).toHaveBeenCalledTimes(1);
       await waitFor(() => {

@@ -21,6 +21,7 @@
 
 - GitHub `model-smoke` 受保护环境：真实 `OPENAI_API_KEY`、`MINIMAX_API_KEY`；图片密钥可用 `IMAGE_API_KEY` 或 MiniMax 密钥。模型、图片与 TTS 地址/型号由工作流变量或默认值指定。
 - GitHub `production` 环境：`ECS_HOST`、`ECS_SSH_KEY`、`MINIMAX_API_KEY`；`ECS_USER` 可选。生产 URL 可由 `PRODUCTION_URL` 指定，默认 `https://story101.live`。
+- 在 `production` 的 Variables 中用 `STORY_SLEEP_MEMBER_PUBLIC_IDS` 单独授权睡眠模式。每个公开 ID 必须是 8 位大写字母或数字，多个 ID 用英文逗号直接连接。不要填登录密钥。每次正式部署以该变量覆盖对应配置，留空或删除变量会在下一次部署时撤销全部睡眠权限。短片和音色设计权限独立管理。
 - ECS 唯一部署目录 `/opt/story2` 中保留服务所需的 `.env`。`JWT_SECRET_KEY` 等生产密钥使用独立值，不能提交到仓库。工作流会更新受管的 MiniMax、图片和每日时间线变量。
 
 本地开发的变量示例见 [`.env.example`](.env.example)；不要把本地 `.env` 当作生产密钥来源。

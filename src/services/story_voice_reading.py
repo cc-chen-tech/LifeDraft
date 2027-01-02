@@ -46,6 +46,7 @@ from src.services import story_cast
 from src.services.narration_controls import SpeechControls, audio_key, effective_controls
 from src.services.story_cast_render import render_plan, render_scene, resolve_cast, supports_cast, synthesize_role
 from src.services.story_voice_ready import signal_first_audio
+from src.services.story_sleep import sleep_mode_available
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -160,6 +161,7 @@ class StoryVoiceReadingService:
             else None
         )
         return VoiceReadingSettingsResponse(
+            sleep_mode_available=sleep_mode_available(self.repository.db, user_id),
             speech_controls=SpeechControls.model_validate(settings.speech_controls if settings and isinstance(settings.speech_controls, dict) else {}),
             member_required=False,
             enabled=True,

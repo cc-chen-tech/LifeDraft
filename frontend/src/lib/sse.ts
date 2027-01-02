@@ -343,6 +343,7 @@ async function fetchSSEWithRetry(
 }
 
 interface ChoiceStreamOptions {
+  sleepMode?: boolean;
   signal?: AbortSignal;
   sourceDigest?: string;
   eventId?: string;
@@ -371,6 +372,7 @@ export async function streamChoice(
     credentials: 'include',
     body: JSON.stringify({
       option_index: choiceIndex,
+      ...(options?.sleepMode ? { sleep_mode: true } : {}),
       event_id: options?.eventId,
       revision: options?.revision,
     }),
@@ -378,6 +380,13 @@ export async function streamChoice(
   }, callbacks, 1);
 
   if (!response.ok) {
+    // A denied replay cannot tell us whether the original request committed.
+    if (response.status === 403 && options?.sleepMode && options.lastEventId === undefined) {
+      const body = await response.json().catch(() => null);
+      if (body?.detail?.code === 'SLEEP_MODE_UNAVAILABLE') {
+        throw Object.assign(new Error('Sleep mode unavailable'), { code: body.detail.code });
+      }
+    }
     throw new Error(`HTTP error! status: ${response.status}`);
   }
 

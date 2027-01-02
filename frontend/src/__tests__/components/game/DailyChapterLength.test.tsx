@@ -16,14 +16,12 @@ async function openTools(isDailyTimeline = true) {
   render(
     <PlayTools
       isDailyTimeline={isDailyTimeline}
-      isSaving={false}
       isStoryBusy={false}
       isViewingHistory={false}
       constraintLevel="expert"
       narrativeStyleId="literary"
       narrativeStyles={[]}
       enableSceneImage
-      onSave={unexpectedAction}
       onOpenHistory={unexpectedAction}
       onOpenCollection={unexpectedAction}
       onOpenChat={unexpectedAction}

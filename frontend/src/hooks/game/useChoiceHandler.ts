@@ -67,7 +67,7 @@ interface UseChoiceHandlerParams {
 }
 
 type ChoiceOperation =
-  | { kind: "normal"; optionIndex: number; isRetry: boolean }
+  | { kind: "normal"; optionIndex: number; isRetry: boolean; origin?: "sleep" }
   | { kind: "custom"; customText: string };
 
 // A 404 refresh can change the chapter without starting another gameplay run.
@@ -176,9 +176,9 @@ export function useChoiceHandler({
     }
   };
 
-  const finishFailed = (notCommitted = false) => {
+  const finishFailed = (reason?: "choice_not_committed" | "sleep_mode_unavailable") => {
     generatingRef.current = false;
-    if (notCommitted) setProcessing(false, "choice_not_committed");
+    if (reason) setProcessing(false, reason);
     else setProcessing(false);
     setConnectionStatus("error");
     setReconnectAttempt(null);
@@ -534,12 +534,14 @@ export function useChoiceHandler({
       clearWatchdog();
 
       if (operation.kind === "normal" && !operation.isRetry && recoveryTarget.dayIndex != null) {
-        const source = rejectedChoiceSource(error, currentEvent, operation.optionIndex);
+        const sleepDenied = operation.origin === "sleep" && error instanceof Error &&
+          "code" in error && error.code === "SLEEP_MODE_UNAVAILABLE";
+        const source = sleepDenied ? sourceDigest : rejectedChoiceSource(error, currentEvent, operation.optionIndex);
         if (source) {
           recoveryTarget.rejectedSource = source;
           if (lostSource(recoveryTarget)) return;
           if (storyChunkReceived) setStoryText(baseStory);
-          finishFailed(true);
+          finishFailed(sleepDenied ? "sleep_mode_unavailable" : "choice_not_committed");
           return;
         }
       }
@@ -744,6 +746,8 @@ export function useChoiceHandler({
       // A retry may have lost even the first frame after a successful commit.
       const options = {
         signal: controller.signal, eventId, revision, saveBranch, sourceDigest,
+        ...(recoveryTarget.operation.kind === "normal" && recoveryTarget.operation.origin === "sleep"
+          ? { sleepMode: true } : {}),
         ...(replay ? { lastEventId: -1 } : {}),
       };
       if (operation.kind === "normal") {
@@ -761,8 +765,8 @@ export function useChoiceHandler({
     }
   };
 
-  const handleChoice = (optionIndex: number, isRetry = false) =>
-    startChoice({ kind: "normal", optionIndex, isRetry });
+  const handleChoice = (optionIndex: number, isRetry = false, origin?: "sleep") =>
+    startChoice({ kind: "normal", optionIndex, isRetry, origin });
 
   const handleCustomChoice = (customText: string) =>
     startChoice({ kind: "custom", customText });

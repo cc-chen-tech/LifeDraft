@@ -18,6 +18,9 @@ function createPlayableWav(): Buffer {
   wav.writeUInt16LE(16, 34);
   wav.write('data', 36);
   wav.writeUInt32LE(dataLength, 40);
+  for (let sample = 0; sample < sampleCount; sample++) {
+    wav.writeInt16LE(Math.round(1200 * Math.sin(2 * Math.PI * 220 * sample / sampleRate)), 44 + sample * 2);
+  }
   return wav;
 }
 
@@ -67,7 +70,7 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
   });
 }
 
-async function installDailyChoiceFixture(page: Page, promoted = false) {
+async function installDailyChoiceFixture(page: Page, promoted = false, sleep = false) {
   const gameId = 880001;
   const summaryRequests: unknown[] = [];
   let polls = 0;
@@ -134,12 +137,12 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
   const timeline = () => ({
     version: 2,
     start_date: '2026-08-13',
-    current_date: dayIndex === 0 ? '2026-08-13' : '2026-08-14',
+    current_date: `2026-08-${13 + dayIndex}`,
     day_index: dayIndex,
     day_number: dayIndex + 1,
     completed_days: dayIndex,
     week_number: 1,
-    weekday: dayIndex === 0 ? 4 : 5,
+    weekday: 4 + dayIndex,
     total_days: 672,
   });
   const gameState = () => ({
@@ -178,11 +181,16 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
   await page.route(`**/api/games/${gameId}/choice`, async (route) => {
     choiceCalls += 1;
     expect(route.request().postDataJSON()).toEqual({
-      option_index: 0,
-      event_id: 'daily-0',
+      option_index: sleep && dayIndex === 0 ? 1 : 0,
+      event_id: `daily-${dayIndex}`,
       revision: 1,
+      ...(sleep ? { sleep_mode: true } : {}),
     });
-    dayIndex = 1;
+    if (sleep) {
+      expect(route.request().headers()['x-story-source-branch']).toBe('original');
+      expect(route.request().headers()['x-story-source-sha256']).toMatch(/^[a-f0-9]{64}$/);
+    }
+    dayIndex += 1;
     currentEvent = promoted ? nextEvent() : null;
     await route.fulfill({
       status: 200,
@@ -198,16 +206,25 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
         })}\n\ndata: [DONE]\n\n`,
     });
   });
-  const nextEvent = () => ({
+  const nextEvent = () => dayIndex === 2 ? {
+      event_id: 'daily-2',
+      revision: 1,
+      story_date: '2026-08-15',
+      event_description: '第三天，他在仓库里认出了旧印章。\n\n掌柜请他留下喝茶。',
+      options: [
+        { text: '坐下喝茶', likely_choice: true, effects: { energy: 1 } },
+        { text: '先去街上看看', effects: { knowledge: 1 } },
+      ],
+    } : {
       event_id: 'daily-1',
       revision: 1,
       story_date: '2026-08-14',
       event_description: '第二天，林舟循着信上的线索来到河边仓库。\n\n晨雾里的仓门半掩着。',
       options: [
-        { text: '进入仓库', effects: { energy: -2 } },
+        { text: '进入仓库', ...(sleep ? { likely_choice: true } : {}), effects: { energy: -2 } },
         { text: '绕到后门观察', effects: { knowledge: 1 } },
       ],
-    });
+    };
   await page.route(`**/api/games/${gameId}/event`, async (route) => {
     currentEvent = nextEvent();
     await route.fulfill({
@@ -237,7 +254,8 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        auto_read_enabled: true,
+        auto_read_enabled: !sleep,
+        sleep_mode_available: sleep,
         selected_voice_color: 'warm_female',
         selected_speed: 1,
         tts_provider: 'minimax',
@@ -288,7 +306,7 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
   await page.route('**/api/voice-reading/read', recording);
   await page.route('**/api/voice-reading/current-cache', recording);
   return {
-    gameId, summaryRequests, narratedTexts,
+    gameId, gameState, summaryRequests, narratedTexts,
     get dayIndex() { return dayIndex; },
     get choiceCalls() { return choiceCalls; },
     get narrationCalls() { return narrationCalls; },
@@ -298,6 +316,78 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
     get polls() { return polls; },
   };
 }
+
+test('sleep mode returns to the original options after membership expires without resubmitting', async ({ page }) => {
+  const fixture = await installDailyChoiceFixture(page, true, true);
+  const requests: string[] = [];
+  await page.route(`**/api/games/${fixture.gameId}/choice`, async route => {
+    expect(route.request().postDataJSON()).toMatchObject({ sleep_mode: true, option_index: 1 });
+    requests.push('choice');
+    await route.fulfill({ status: 403, json: { detail: { code: 'SLEEP_MODE_UNAVAILABLE' } } });
+  });
+  await page.route(`**/api/games/${fixture.gameId}/choice-snapshot`, async route => {
+    expect(route.request().method()).toBe('GET');
+    requests.push('snapshot');
+    await route.fulfill({ json: fixture.gameState() });
+  });
+  await page.goto(`/play?gameId=${fixture.gameId}`);
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  const toggle = page.getByRole('checkbox', { name: '睡眠模式' });
+  await expect(toggle).toBeEnabled();
+  await page.locator('label').filter({ has: toggle }).click();
+  await expect(page.getByText('睡眠模式已关闭', { exact: true })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole('button', { name: '返回选项' }).click();
+  await expect(page.getByRole('button', { name: /拆开信封/ }).first()).toBeVisible();
+  expect(requests).toEqual(['choice', 'snapshot']);
+  expect(fixture.dayIndex).toBe(0);
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  await expect(toggle).not.toBeChecked();
+});
+
+test('sleep mode plays all three days, selecting only the first two recommendations', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 610 });
+  const fixture = await installDailyChoiceFixture(page, true, true);
+  const heard: string[] = [];
+  await page.exposeFunction('heardScene', (source: string) => { heard.push(source); });
+  await page.addInitScript(() => {
+    const played = new Set<string>();
+    document.addEventListener('timeupdate', event => {
+      const audio = event.target;
+      if (!(audio instanceof HTMLAudioElement) || audio.paused || audio.seeking || audio.muted ||
+          audio.currentTime < 0.1 || !audio.currentSrc.includes('day-') || played.has(audio.currentSrc)) return;
+      played.add(audio.currentSrc);
+      void (window as Window & { heardScene?: (source: string) => void }).heardScene?.(
+        new URL(audio.currentSrc).pathname.split('/').pop()!,
+      );
+    }, true);
+  });
+  await page.goto(`/play?gameId=${fixture.gameId}`);
+  const settings = page.getByRole('dialog', { name: '朗读设置' });
+  const toggle = settings.getByRole('checkbox', { name: '睡眠模式' });
+  const length = settings.getByRole('combobox', { name: '连听天数' });
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).not.toBeChecked();
+  await expect(settings.getByRole('checkbox', { name: '下一章自动播放' })).not.toBeChecked();
+  await settings.locator('label').filter({ has: page.getByRole('checkbox', { name: '睡眠模式' }) }).click();
+  await expect(length).toHaveValue('10');
+  await expect(length).toBeInViewport({ ratio: 1, timeout: 1_500 });
+  await length.selectOption('3');
+  await expect(length).toHaveValue('3');
+
+  // No further input until the last day's normal choice sheet returns.
+  const choices = page.getByRole('dialog', { name: '你的选择' });
+  await expect(choices.getByRole('button', { name: /坐下喝茶/ })).toBeVisible({ timeout: 20_000 });
+  expect(heard).toEqual(['0-0', '0-1', '1-0', '1-1', '2-0', '2-1'].map(id => `day-${id}.wav`));
+  expect(fixture.choiceCalls).toBe(2);
+  expect(fixture.dayIndex).toBe(2);
+  await choices.getByRole('button', { name: '关闭选项' }).click();
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  await expect(toggle).not.toBeChecked();
+  await expect(length).toHaveCount(0);
+  await expect(settings.getByRole('checkbox', { name: '下一章自动播放' })).not.toBeChecked();
+  fixture.expectNoMusic();
+});
 
 for (const scenario of ['played', 'skipped', 'requires a source', 'skipped, requires a source'] as const) {
   test(`a choice starts the next day's audio without another tap (${scenario})`, async ({ page }) => {

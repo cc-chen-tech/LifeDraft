@@ -21,7 +21,6 @@ function makeProbe(label: string) {
 
 function FrameHarness({ children }: { children: ReactElement }) {
   const stableTools = {
-    isSaving: false,
     isStoryBusy: false,
     isViewingHistory: false,
     constraintLevel: "expert" as const,
@@ -32,7 +31,6 @@ function FrameHarness({ children }: { children: ReactElement }) {
     rewriteDisabledReason: "",
     soundAvailable: false,
     enableSceneImage: true,
-    onSave: () => undefined,
     onOpenHistory: () => undefined,
     onOpenCollection: () => undefined,
     onOpenChat: () => undefined,
