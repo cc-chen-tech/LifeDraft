@@ -95,7 +95,9 @@ def test_recheck_access_before_persisting_an_already_authorized_choice(
 @pytest.mark.parametrize("route", ["choice", "choice-sync"])
 def test_revocation_blocks_automatic_but_not_manual_choices(reader, game, route, monkeypatch):
     monkeypatch.setenv(GRANT, "OTHER001")
-    assert _submit(reader, game, route).status_code == 403
+    denied = _submit(reader, game, route)
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "SLEEP_MODE_UNAVAILABLE"
     assert _saved(game)["day_history"] == []
     assert _submit(reader, game, route, index=0, sleep=False).status_code == 200
     receipt, = _saved(game)["day_history"]

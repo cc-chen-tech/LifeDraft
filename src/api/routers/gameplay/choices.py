@@ -164,7 +164,9 @@ def _require_sleep_choice(
 ) -> None:
     with SessionLocal() as db:
         if not sleep_mode_available(db, user_id):
-            raise HTTPException(403, "睡眠模式是会员功能")
+            raise HTTPException(403, detail={
+                "code": "SLEEP_MODE_UNAVAILABLE", "message": "睡眠模式是会员功能",
+            })
     if not daily or not req.event_id or req.revision is None or not source_digest:
         raise HTTPException(409, detail=STALE)
 

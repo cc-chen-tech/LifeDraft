@@ -468,6 +468,20 @@ describe('SSE Streaming', () => {
   });
 
   describe('streamChoice', () => {
+    it.each([
+      [true, undefined, 'SLEEP_MODE_UNAVAILABLE', true],
+      [true, -1, 'SLEEP_MODE_UNAVAILABLE', false],
+      [false, undefined, 'SLEEP_MODE_UNAVAILABLE', false],
+      [true, undefined, 'FORBIDDEN', false],
+    ] as const)('only recognizes an explicit denial on the initial sleep request (%s, %s, %s)',
+      async (sleepMode, lastEventId, code, denied) => {
+        mockFetch.mockResolvedValueOnce({ ok: false, status: 403, json: async () => ({ detail: { code } }) });
+        const result = streamChoice(123, 2, {}, { sleepMode, lastEventId });
+        if (denied) await expect(result).rejects.toMatchObject({ code: 'SLEEP_MODE_UNAVAILABLE' });
+        else await expect(result).rejects.toThrow('status: 403');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
     it('marks only hands-free choices and preserves their original menu identity', async () => {
       for (const sleepMode of [true, false]) {
         mockFetch.mockResolvedValueOnce({ ok: true, body: createMockStream(['data: [DONE]\n\n']) });

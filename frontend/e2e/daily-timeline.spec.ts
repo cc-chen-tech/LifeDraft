@@ -306,7 +306,7 @@ async function installDailyChoiceFixture(page: Page, promoted = false, sleep = f
   await page.route('**/api/voice-reading/read', recording);
   await page.route('**/api/voice-reading/current-cache', recording);
   return {
-    gameId, summaryRequests, narratedTexts,
+    gameId, gameState, summaryRequests, narratedTexts,
     get dayIndex() { return dayIndex; },
     get choiceCalls() { return choiceCalls; },
     get narrationCalls() { return narrationCalls; },
@@ -316,6 +316,33 @@ async function installDailyChoiceFixture(page: Page, promoted = false, sleep = f
     get polls() { return polls; },
   };
 }
+
+test('sleep mode returns to the original options after membership expires without resubmitting', async ({ page }) => {
+  const fixture = await installDailyChoiceFixture(page, true, true);
+  const requests: string[] = [];
+  await page.route(`**/api/games/${fixture.gameId}/choice`, async route => {
+    expect(route.request().postDataJSON()).toMatchObject({ sleep_mode: true, option_index: 1 });
+    requests.push('choice');
+    await route.fulfill({ status: 403, json: { detail: { code: 'SLEEP_MODE_UNAVAILABLE' } } });
+  });
+  await page.route(`**/api/games/${fixture.gameId}/choice-snapshot`, async route => {
+    expect(route.request().method()).toBe('GET');
+    requests.push('snapshot');
+    await route.fulfill({ json: fixture.gameState() });
+  });
+  await page.goto(`/play?gameId=${fixture.gameId}`);
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  const toggle = page.getByRole('checkbox', { name: '睡眠模式' });
+  await expect(toggle).toBeEnabled();
+  await page.locator('label').filter({ has: toggle }).click();
+  await expect(page.getByText('睡眠模式已关闭', { exact: true })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole('button', { name: '返回选项' }).click();
+  await expect(page.getByRole('button', { name: /拆开信封/ }).first()).toBeVisible();
+  expect(requests).toEqual(['choice', 'snapshot']);
+  expect(fixture.dayIndex).toBe(0);
+  await page.getByRole('button', { name: '朗读设置' }).click();
+  await expect(toggle).not.toBeChecked();
+});
 
 test('sleep mode plays all three days, selecting only the first two recommendations', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 610 });
