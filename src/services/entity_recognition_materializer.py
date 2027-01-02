@@ -26,7 +26,7 @@ def _safe_int(
         return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     parsed = max(minimum, parsed)
     return min(maximum, parsed) if maximum is not None else parsed

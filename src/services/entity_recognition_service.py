@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from config.feature_flags import get_feature
 from src.observability.diagnostics import emit_diagnostic
 from src.services.base_extraction import BaseExtractionService
 from src.services.collection_entity_types import (
@@ -45,6 +46,28 @@ def _normalize_story_text_cached(story_text: str) -> str:
     return re.sub(r"\s+", " ", story_text).strip()
 
 
+def _daily_entity_prose(day: Dict[str, Any]) -> str:
+    from src.game.daily_enrichment import daily_prose
+
+    # Older records used story_text. A deliberate edit to "" must still win.
+    if "event_description" not in day and "story_text" in day:
+        day = {**day, "event_description": day["story_text"]}
+    return daily_prose(day, allow_summary=False)
+
+
+def _log_recognition_failure(error: Exception, *, daily: bool) -> None:
+    # Missing credentials fail locally, before any provider telemetry.
+    if isinstance(error, ValueError) and error.args == ("OpenAI API key is required",):
+        emit_diagnostic(
+            "entity_recognition_key_missing", phase="configuration", outcome="failed",
+            error_code="missing_api_key",
+        )
+    elif daily:
+        logger.warning("Daily entity recognition failed (%s)", type(error).__name__)
+    else:
+        logger.exception("Entity recognition failed")
+
+
 def _build_entity_recognition_cache_key(
     story_text: str,
     existing_items: List[str],
@@ -53,6 +76,7 @@ def _build_entity_recognition_cache_key(
     min_appearances: int,
     language: str,
     eligible_character_names: Optional[List[str]],
+    prior_prose: Optional[str] = None,
 ) -> str:
     """构建识别缓存 key：所有影响结果的输入都必须参与。"""
     payload = {
@@ -63,6 +87,7 @@ def _build_entity_recognition_cache_key(
         "min_appearances": min_appearances,
         "language": language,
         "eligible_character_names": sorted(eligible_character_names or []),
+        "prior_prose": prior_prose,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -101,7 +126,7 @@ class EntityRecognitionService(BaseExtractionService):
         min_appearances: int = 3,
         language: str = "zh",
         eligible_character_names: Optional[List[str]] = None,
-    ) -> Dict[str, List[Dict[str, Any]]]:
+    ) -> Dict[str, Any]:
         """从历史记录中识别实体。
 
         Args:
@@ -114,16 +139,32 @@ class EntityRecognitionService(BaseExtractionService):
 
         Returns:
             {"items": [...], "characters": [...], "landmarks": [...]}
+            每日自动提取失败时另有 extraction_failed 标记，保留同日其他成功的提取结果。
         """
         if not round_history:
             return {"items": [], "characters": [], "landmarks": []}
 
+        # Only the automatic worker has a snapshot ending at the settled day.
+        # Interactive recognition supplies a (possibly empty) character list.
+        daily = (
+            self.ai_client is not None
+            and language == "zh"
+            and eligible_character_names is None
+            and len(round_history) > 1
+            and type(round_history[-1].get("day_index")) is int
+            and "legacy_week" not in round_history[-1]
+            and get_feature("daily_enrichment_history")
+            and get_feature("daily_story_evidence")
+        )
         try:
-            # 构建完整故事文本
-            story_text = self._build_story_text(round_history)
-
-            # 使用基类的截断逻辑
-            story_text = self._truncate_recognition_story(story_text)
+            prior_prose = None
+            if daily:
+                story_text = _daily_entity_prose(round_history[-1])
+                if not story_text.strip():
+                    return {"items": [], "characters": [], "landmarks": []}
+                prior_prose = "\n".join(_daily_entity_prose(day) for day in round_history[:-1])
+            else:
+                story_text = self._truncate_recognition_story(self._build_story_text(round_history))
 
             # 统计有效事件数量
             valid_events = sum(
@@ -160,6 +201,7 @@ class EntityRecognitionService(BaseExtractionService):
                 min_appearances=min_appearances,
                 language=language,
                 eligible_character_names=eligible_character_names,
+                prior_prose=prior_prose,
             )
             now = time.time()
             with _ENTITY_RECOGNITION_CACHE_LOCK:
@@ -174,33 +216,42 @@ class EntityRecognitionService(BaseExtractionService):
                         return copy.deepcopy(cached_result)
                     del _ENTITY_RECOGNITION_CACHE[cache_key]
 
-            from config.prompts.entity_recognition_prompt import \
-                get_entity_recognition_prompt
+            extraction_failed = False
+            if daily:
+                known_names = set(existing_items + existing_characters + existing_landmarks)
+                try:
+                    result = self._recognize_daily_chapter(story_text, known_names)
+                except Exception as exc:
+                    # Later chapters will not rescan this one. Discard the
+                    # entire reply and run the same local evidence pass below.
+                    _log_recognition_failure(exc, daily=True)
+                    extraction_failed = True
+                    result = {"items": [], "characters": [], "landmarks": []}
+                story_character_names = self._extract_named_people_uncached(
+                    story_text, existing_characters, defer_aliases=True,
+                )
+            else:
+                from config.prompts.entity_recognition_prompt import get_entity_recognition_prompt
 
-            prompt = get_entity_recognition_prompt(
-                story_text=story_text,
-                existing_items=existing_items,
-                existing_characters=existing_characters,
-                existing_landmarks=existing_landmarks,
-                min_appearances=min_appearances,
-                language=language,
-            )
-
-            sys_prompt = self._get_system_prompt("story_analyzer", language)
-
-            response = self._call_ai(
-                language=language,
-                system_prompt=sys_prompt,
-                user_prompt=prompt,
-                temperature=0.3,
-                max_tokens=2048,
-            )
-
-            result = self._parse_recognition_response(response)
-            story_character_names = self._extract_named_people(
-                story_text,
-                known_person_names=existing_characters,
-            )
+                prompt = get_entity_recognition_prompt(
+                    story_text=story_text,
+                    existing_items=existing_items,
+                    existing_characters=existing_characters,
+                    existing_landmarks=existing_landmarks,
+                    min_appearances=min_appearances,
+                    language=language,
+                )
+                response = self._call_ai(
+                    language=language,
+                    system_prompt=self._get_system_prompt("story_analyzer", language),
+                    user_prompt=prompt,
+                    temperature=0.3,
+                    max_tokens=2048,
+                )
+                result = self._parse_recognition_response(response)
+                story_character_names = self._extract_named_people(
+                    story_text, known_person_names=existing_characters,
+                )
             result = self._filter_cross_category_entities(
                 result,
                 story_character_names=story_character_names,
@@ -222,19 +273,38 @@ class EntityRecognitionService(BaseExtractionService):
                 existing_items=existing_items,
                 existing_characters=existing_characters,
                 existing_landmarks=existing_landmarks,
-                min_appearances=min_appearances,
+                # The daily threshold is evaluated across all accepted prose below.
+                min_appearances=1 if daily else min_appearances,
                 eligible_character_names=effective_character_names,
+                story_character_names=story_character_names,
             )
             result = self._filter_cross_category_entities(
                 result,
                 story_character_names=story_character_names,
                 existing_characters=existing_characters,
             )
+            if prior_prose is not None:
+                # A longer fragment below the threshold must not suppress a
+                # recurring place as its alias. The same holds for known names.
+                for group, rows in result.items():
+                    threshold = 1 if group == "characters" else min_appearances
+                    accepted = []
+                    for row in rows:
+                        name = row["name"]
+                        count = prior_prose.count(name) + story_text.count(name)
+                        if name in known_names or count < threshold:
+                            continue
+                        row["appear_count"] = count
+                        row["appear_contexts"] = [self._first_context(name, story_text)]
+                        accepted.append(row)
+                    result[group] = accepted
             result = self._normalize_recognized_entities(
                 result,
                 existing_characters=existing_characters,
                 existing_landmarks=existing_landmarks,
             )
+            if extraction_failed:
+                return {**result, "extraction_failed": True}
             logger.info(
                 f"Parsed entities: {len(result.get('items', []))} items, "
                 f"{len(result.get('characters', []))} characters, "
@@ -251,15 +321,11 @@ class EntityRecognitionService(BaseExtractionService):
             return result
 
         except Exception as e:
-            # This local configuration failure has no provider response.
-            # Keep the failed attempt and the deterministic fallback distinct.
-            if isinstance(e, ValueError) and e.args == ("OpenAI API key is required",):
-                emit_diagnostic(
-                    "entity_recognition_key_missing", phase="configuration", outcome="failed",
-                    error_code="missing_api_key",
-                )
-            else:
-                logger.exception("Entity recognition failed")
+            _log_recognition_failure(e, daily=daily)
+            if daily:
+                # A failed optional extraction must not erase the narrative and
+                # world receipts, populate the cache or publish partial JSON.
+                return {"items": [], "characters": [], "landmarks": [], "extraction_failed": True}
             try:
                 fallback_story = self._truncate_recognition_story(
                     self._build_story_text(round_history)
@@ -275,6 +341,53 @@ class EntityRecognitionService(BaseExtractionService):
             except Exception:
                 logger.exception("Deterministic entity recognition fallback failed")
                 return {"items": [], "characters": [], "landmarks": []}
+
+    def _recognize_daily_chapter(
+        self, story_text: str, known_names: set[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        from config.prompts.entity_recognition_prompt import get_daily_entity_recognition_prompt
+
+        chapter = self._truncate_recognition_story(story_text)
+        prompt = get_daily_entity_recognition_prompt(
+            chapter, sorted(name for name in known_names if name in chapter)
+        )
+        raw = self.ai_client.call(
+            system_prompt=self._get_system_prompt("story_analyzer", "zh"),
+            user_prompt=prompt,
+            temperature=0.3,
+            max_tokens=2048,
+            thinking=False,
+            # A chapter is one bounded request, including transport and queueing.
+            request_deadline=time.monotonic() + 60,
+            response_format={"type": "json_object"},
+            _allow_truncation_recovery=False,
+        )
+        data = json.loads(raw)
+        result: Dict[str, List[Dict[str, Any]]] = {}
+        for group in ("items", "characters", "landmarks"):
+            if not isinstance(data, dict) or not isinstance(data.get(group), list):
+                raise ValueError("Incomplete daily entity response")
+            result[group] = []
+            seen = set(known_names)
+            kind = "role" if group == "characters" else "category"
+            for row in data[group]:
+                if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                    raise ValueError("Invalid daily entity")
+                name = row["name"].strip()
+                if not name or name in seen or name not in story_text:
+                    continue
+                if not isinstance(row.get(kind, ""), str) or not isinstance(row.get("description"), str):
+                    raise ValueError("Invalid daily entity details")
+                # The materializer also accepts relationship updates from
+                # other sources. Chapter recognition may only describe entities.
+                entity = {"name": name, "description": row["description"]}
+                if kind in row:
+                    entity[kind] = row[kind]
+                if group != "characters":
+                    entity["importance"] = self._validate_importance(row.get("importance", "normal"))
+                result[group].append(entity)
+                seen.add(name)
+        return result
 
     def extract_item_description(
         self,
@@ -432,6 +545,7 @@ class EntityRecognitionService(BaseExtractionService):
         existing_landmarks: List[str],
         min_appearances: int,
         eligible_character_names: Optional[List[str]] = None,
+        story_character_names: Optional[List[str]] = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
         """用确定性文本识别补足 AI 漏掉的明显实体。
 
@@ -444,10 +558,10 @@ class EntityRecognitionService(BaseExtractionService):
             "landmarks": list(result.get("landmarks", [])),
         }
 
-        story_character_names = self._extract_named_people(
-            story_text,
-            known_person_names=existing_characters,
-        )
+        if story_character_names is None:
+            story_character_names = self._extract_named_people(
+                story_text, known_person_names=existing_characters,
+            )
         character_candidates = self._ordered_unique(
             [*(eligible_character_names or []), *story_character_names]
         )
@@ -673,6 +787,8 @@ class EntityRecognitionService(BaseExtractionService):
         self,
         story_text: str,
         known_person_names: Optional[List[str]] = None,
+        *,
+        defer_aliases: bool = False,
     ) -> List[str]:
         """提取中文故事中明确命名的人物（原始实现）。"""
         single_surnames = (
@@ -721,7 +837,7 @@ class EntityRecognitionService(BaseExtractionService):
                 name, known_person_names or []
             )
         )
-        return self._prune_person_aliases(candidates)
+        return candidates if defer_aliases else self._prune_person_aliases(candidates)
 
     def _looks_like_person_name(self, name: str) -> bool:
         """过滤中文人名兜底中的常见短语误识别。"""
@@ -1024,6 +1140,10 @@ class EntityRecognitionService(BaseExtractionService):
         """
         if not entity.get("name"):
             return False
+
+        # Recognition describes entities. Only choices and explicit collection
+        # inputs can supply relationship scores to the shared materializer.
+        entity.pop("affinity", None)
 
         # 使用基类的验证方法
         entity["importance"] = self._validate_importance(entity.get("importance", "normal"))
