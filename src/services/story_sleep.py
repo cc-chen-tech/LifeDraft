@@ -6,9 +6,12 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from src.database.models import User
+from src.services.membership import premium_available
 
 
 def sleep_mode_available(db: Session, user_id: Optional[int]) -> bool:
+    if premium_available(db, user_id):
+        return True
     members = {
         value.strip() for value in os.getenv("STORY_SLEEP_MEMBER_PUBLIC_IDS", "").split(",")
         if value.strip()

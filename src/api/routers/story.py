@@ -32,6 +32,8 @@ from src.api.schemas import (
     StoryChatResponse,
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.chapter_access import quota_error, require_generation_credit
+from src.services.membership import QuotaExhausted
 from src.api.services.generation_snapshot import require_current_event
 from src.api.services.regeneration_receipts import regeneration_digest
 from src.api.services.session_service import discard_rewound_session, story_delivery
@@ -119,6 +121,7 @@ async def regenerate_story(
     source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
+    await require_generation_credit(user_id, game_loop)
     branch = getattr(game_loop.player_state, "save_branch", None) or "original"
 
     wait = SubscriberWait(game_loop, "sync", "regeneration")
@@ -135,6 +138,8 @@ async def regenerate_story(
         async with story_delivery(session, game_loop, branch):
             if snapshot.status == "failed" or snapshot.result is None:
                 failure = snapshot.failure or {}
+                if failure.get("code") == QuotaExhausted.code:
+                    raise quota_error()
                 status = 409 if failure.get("code") == "STALE_EVENT_REVISION" else 500
                 if failure.get("retained_current"):
                     await require_retained_story(game_loop, game_id, session, operation.key)
@@ -212,6 +217,7 @@ async def regenerate_story_stream(
     source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
+    await require_generation_credit(user_id, game_loop)
 
     # Parse Last-Event-ID for reconnection support
     last_event_id_str = request.headers.get("Last-Event-ID")

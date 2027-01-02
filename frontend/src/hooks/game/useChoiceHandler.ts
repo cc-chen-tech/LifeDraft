@@ -5,6 +5,7 @@ import { useGameStore, useSessionStore } from "@/stores/useGameStore";
 import { chapterLengthUpdate, type SessionState } from "@/stores/useSessionStore";
 import { choiceSourceDigest, matchesChoiceReceiptSource, storySourceDigest } from "@/lib/storySource";
 import { streamChoice, streamCustomChoice } from "@/lib/sse";
+import { openMembership, quotaExhausted } from "@/lib/membership";
 import type { StreamActivityKind } from "@/lib/sse";
 import type { EventOption, GameEvent, DailyTimeline } from "@/lib/types";
 import type { Phase, ConnectionStatus } from "./usePhaseManager";
@@ -532,6 +533,20 @@ export function useChoiceHandler({
     const recover = async (error: unknown): Promise<void> => {
       if (!isLive() || isAbortError(error) || lostSource(recoveryTarget)) return;
       clearWatchdog();
+
+      if (quotaExhausted(error)) {
+        // No choice was committed. Return to the exact menu, without replaying
+        // the decision or sending a second request via the sync fallback.
+        recoveryTargetRef.current = null;
+        generatingRef.current = false;
+        setProcessing(false);
+        setConnectionStatus(null);
+        setReconnectAttempt(null);
+        setTransport("active");
+        setPhase("options");
+        openMembership();
+        return;
+      }
 
       if (operation.kind === "normal" && !operation.isRetry && recoveryTarget.dayIndex != null) {
         const sleepDenied = operation.origin === "sleep" && error instanceof Error &&

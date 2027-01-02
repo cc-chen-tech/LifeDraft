@@ -33,6 +33,7 @@ from src.game.daily_timeline import build_daily_timeline, is_daily_timeline, nor
 from src.game.daily_writing_history import branch_history, writing_days
 from src.game.round.daily_choice_processor import project_daily_choice
 from src.game.world_projection_schema import compute_projection_source_hash
+from src.services.membership import can_generate, publish_chapter
 from src.services.daily_recommended_prefetch_repository import (
     DailyRecommendedPrefetchRepository,
     prefetch_source_hash,
@@ -338,7 +339,10 @@ def consume_ready_prefetch(
             return False
     except (TypeError, ValueError):
         return False
-    return DailyRecommendedPrefetchRepository(db).consume_task(resolution.task_id)
+    if not DailyRecommendedPrefetchRepository(db).consume_task(resolution.task_id):
+        return False
+    publish_chapter(db, resolution.game_id, resolution.next_event.event_id)
+    return True
 
 
 def finalize_choice_prefetch(resolution: ChoicePrefetchResolution) -> None:
@@ -617,6 +621,8 @@ def ensure_daily_recommended_prefetch(
                     and state._loaded_weekly_slot is None and state.projected_weekly_slot is None
                     and not (state.scene_versions or {}).get("pending_weekly")
                 )
+            if game.user_id is not None and not can_generate(db, int(game.user_id)):
+                return False
             # Rebuild the source half under the game lock. It includes the
             # current chapter length and the choice-payoff writer version.
             source = _prefetch_source(
@@ -871,6 +877,8 @@ def _worker_has_source(
 ) -> bool:
     # The preference can change without creating a new chapter snapshot.
     if game is None or game_chapter_length(game) != (length or "standard"):
+        return False
+    if game.user_id is not None and not can_generate(db, int(game.user_id)):
         return False
     listen = length == "listen"
     saved = _latest_source(db, int(task.game_id))

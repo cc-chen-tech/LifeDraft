@@ -26,6 +26,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { MEMBERSHIP_CHANGED } from "@/lib/membership";
 import { pollStoryVoiceJob } from "@/lib/storyVoicePolling";
 import { useStoryAudioFocus } from "./useStoryAudioFocus";
 import { reportDiagnostic } from "@/lib/remote-log";
@@ -275,6 +276,19 @@ function StoryListeningSession({
   const [speed, setSpeed] = useState(1);
   const [autoRead, setAutoRead] = useState(audioSession.autoRead);
   const [sleepAvailable, setSleepAvailable] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const refreshMembership = () => {
+      void api.voice_reading.getSettings(controller.signal).then(settings => {
+        if (!controller.signal.aborted) setSleepAvailable(settings.sleep_mode_available === true);
+      }).catch(() => {});
+    };
+    window.addEventListener(MEMBERSHIP_CHANGED, refreshMembership);
+    return () => {
+      window.removeEventListener(MEMBERSHIP_CHANGED, refreshMembership);
+      controller.abort();
+    };
+  }, []);
   const sleeping = sleepAvailable && sleepMode?.days != null;
   const restoreSleep = useEffectEvent((available: boolean) => {
     setSleepAvailable(available);

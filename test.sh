@@ -425,6 +425,10 @@ run_mypy() {
     
     echo -e "${YELLOW}运行 mypy 严格静态类型检查...${NC}"
     MYPY_STRICT_TARGETS=(
+        src/services/membership.py
+        src/services/membership_operator.py
+        src/api/routers/membership.py
+        src/api/services/chapter_access.py
         src/observability/diagnostics.py
         src/observability/story_logging.py
         src/observability/request_context.py
@@ -665,6 +669,7 @@ run_e2e_browser_impl() {
     echo -e "${YELLOW}后端端口: ${E2E_BACKEND_PORT}，前端端口: ${E2E_FRONTEND_PORT}${NC}"
 
     LOCAL_E2E_DB_URL="sqlite:///$E2E_DB_PATH"
+    export E2E_MEMBERSHIP_DB="$E2E_DB_PATH"
     DATABASE_URL="$LOCAL_E2E_DB_URL" \
     python -c "from src.database.models import init_db; init_db()"
     local init_result=$?

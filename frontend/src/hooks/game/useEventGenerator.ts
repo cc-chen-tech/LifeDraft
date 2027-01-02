@@ -5,6 +5,7 @@ import { useGameStore } from "@/stores/useGameStore";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { streamGameEvent } from "@/lib/sse";
+import { openMembership, quotaExhausted, QUOTA_EXHAUSTED } from "@/lib/membership";
 import type { GenerationFailurePayload, StreamActivityKind } from "@/lib/sse";
 import type { EventOption, GameEvent } from "@/lib/types";
 import type { Phase, ConnectionStatus } from "./usePhaseManager";
@@ -457,6 +458,12 @@ export function useEventGenerator({
     const handleStreamError = async (error: unknown): Promise<void> => {
       if (!isLive() || isAbortError(error)) return;
       clearWatchdog();
+      if (quotaExhausted(error)) {
+        const message = "本期章节已用完，请兑换后继续。";
+        finishAsFailed({ code: QUOTA_EXHAUSTED, message, summary: message, retryable: true });
+        openMembership();
+        return;
+      }
       const errorMessage = parseSSEError(error);
       if (errorMessage.includes("404") || errorMessage.includes("No active game session")) {
         await handle404();
