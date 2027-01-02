@@ -14,11 +14,14 @@ from src.ai.budgets import (
 )
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import is_plain_narrative
-from src.ai.option_generator import RESOURCE_EFFECT_LIMIT, OptionGenerator
+from src.ai.option_generator import (
+    RESOURCE_EFFECT_LIMIT,
+    OptionGenerator,
+    unverified_relationship_names,
+)
 from src.ai.prompt_sanitizer import sanitize_user_choice
-from src.ai.quick_validator import QuickValidator, quick_validate_story
+from src.ai.quick_validator import quick_validate_story
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
-from src.game.constants import GENERIC_CHARACTER_NAMES
 from src.game.effects import RESOURCE_EFFECT_KEYS
 from src.observability.diagnostics import emit_diagnostic
 
@@ -26,6 +29,33 @@ _MENU_ACTION = re.compile(
     r'^(?:请)?(?:点击|点按|按下|选择)\s*[「“【"]?(?:存档|读档|结束(?:本)?回合|下一回合)'
     r'[」”】"]?(?:按钮|键)?[。！!]*$'
 )
+
+
+def validation_people_names(
+    state: Optional[dict[str, Any]],
+    settings: Optional[dict[str, Any]],
+    *,
+    for_options: bool = False,
+) -> list[str]:
+    """The menu may update existing scores without adding people to the prose cast."""
+    from config.prompts._helpers import _collect_available_people
+    from config.prompts.story_prompts import _prompt_relationships, resolve_protagonist_name
+    from src.game.daily_timeline import is_daily_timeline
+
+    names = [
+        str(person.get("name") or "").strip()
+        for person in _collect_available_people(settings)
+        if str(person.get("name") or "").strip()
+    ]
+    hero = resolve_protagonist_name(state or {}, settings, None)
+    if hero and hero not in names:
+        names.append(hero)
+    if for_options and state and is_daily_timeline(state):
+        # Match the prompt, including the preset roster filter and zero-valued scores.
+        for name in _prompt_relationships(state, settings, hero):
+            if isinstance(name, str) and name.strip() and name not in names:
+                names.append(name)
+    return names
 
 
 @dataclass
@@ -39,6 +69,26 @@ class RoundOptionRecovery:
     reasons: list[str] = field(default_factory=list)
     rejected: set[str] = field(default_factory=set, repr=False)
     fallback_count: int = 0
+
+    def repair_relationship_effects(self, options: list[EventOption]) -> int:
+        """Drop only unsupported deltas when the remaining action stands on its own."""
+        repaired = 0
+        for option in options:
+            missing = unverified_relationship_names(
+                option, self.story, self.available_people, self.language,
+            )
+            if not missing:
+                continue
+            effects = dict(option.effects)
+            valid = {k: v for k, v in effects.pop("relationships").items() if k not in missing}
+            if valid:
+                effects["relationships"] = valid
+            # A correction cannot make a blank, unsafe or invented action playable.
+            candidate = option.model_copy(update={"effects": effects})
+            if self._rejection(candidate) is None:
+                option.effects = effects
+                repaired += len(missing)
+        return repaired
 
     def screen(self, options: list[EventOption]) -> list[EventOption]:
         usable = []
@@ -63,16 +113,8 @@ class RoundOptionRecovery:
             return "option_unsafe"
         if not option.effects:
             return "option_effect_format"
-        for name in option.effects.get("relationships", {}):
-            if (
-                name not in self.available_people
-                and name not in GENERIC_CHARACTER_NAMES
-                and (
-                    name.casefold() not in self.story.casefold()
-                    or QuickValidator.only_embedded_title(name, self.story, self.language, self.available_people)
-                )
-            ):
-                return "option_cast"
+        if unverified_relationship_names(option, self.story, self.available_people, self.language):
+            return "option_cast"
         check = quick_validate_story(
             text, self.character_settings, self.available_people, language=self.language
         )

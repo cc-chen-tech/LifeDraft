@@ -120,6 +120,23 @@ def _is_generic_option(text: str, language: str) -> bool:
     return count > 0 and all(word in _FILLER_EN for word in rest.split())
 
 
+def unverified_relationship_names(
+    option: EventOption, story: str, available_people: list[str], language: str,
+) -> list[str]:
+    """Use the same evidence for repair, screening and final validation."""
+    normalized = story.lower()
+    return [
+        name
+        for name in option.effects.get("relationships", {})
+        if name not in available_people
+        and name not in GENERIC_CHARACTER_NAMES
+        and (
+            name.lower() not in normalized
+            or QuickValidator.only_embedded_title(name, story, language, available_people)
+        )
+    ]
+
+
 class IncompleteModelOptions(ValueError):
     """The provider did not supply enough usable options without local fill."""
 
@@ -206,6 +223,14 @@ class OptionGenerator:
         if recovery is not None and not retry_count and not recovery.reasons:
             recovery.reasons.append("option_budget")
         daily_mode = is_daily_timeline(player_state)
+        effect_check = recovery
+        if daily_mode and effect_check is None:
+            from src.ai.round_options import RoundOptionRecovery, validation_people_names
+
+            effect_check = RoundOptionRecovery(
+                story_description, language, character_settings,
+                validation_people_names(player_state, character_settings, for_options=True),
+            )
 
         def selected(event: GameEvent) -> GameEvent:
             observe_story(
@@ -305,8 +330,14 @@ class OptionGenerator:
                         daily_mode=daily_mode,
                         repair_recommendation=recovery is not None,
                     )
+                    if effect_check is not None:
+                        self.normalize_option_relationships(
+                            parsed_options, character_settings,
+                            known_recipients=effect_check.available_people if daily_mode else None,
+                        )
+                        if daily_mode and effect_check.repair_relationship_effects(parsed_options):
+                            note_option_repair()
                     if recovery is not None:
-                        self.normalize_option_relationships(parsed_options, character_settings)
                         parsed_options = recovery.screen(parsed_options)
                     if daily_mode and len(retained_options) == display_budget.option_count:
                         flags = [
@@ -913,6 +944,8 @@ class OptionGenerator:
     def normalize_option_relationships(
         options: List[EventOption],
         character_settings: Optional[Dict[str, Any]],
+        *,
+        known_recipients: Optional[List[str]] = None,
     ) -> None:
         if not character_settings:
             return
@@ -942,7 +975,7 @@ class OptionGenerator:
                     fixed_relationships = {}
                     for name, value in relationships.items():
                         # Check if name is valid
-                        if name in valid_names:
+                        if name in valid_names or (known_recipients and name in known_recipients):
                             fixed_relationships[name] = value
                         else:
                             found_match = False
@@ -1070,31 +1103,16 @@ class OptionGenerator:
 
         # 2. 检查人物名是否在允许列表中
         # 如果人物已在故事文本中出现，则允许其在 relationships 中使用
-        story_text_lower = story_description.lower() if story_description else ""
         if available_people:
             for i, option in enumerate(event.options):
-                relationships = option.effects.get("relationships", {})
-                for name in relationships.keys():
-                    if name not in available_people:
-                        # 允许一些通用称谓
-                        if name in GENERIC_CHARACTER_NAMES:
-                            continue
-                        # 允许故事中已经出现过的人物（AI 可能在之前的轮次中引入了该人物）
-                        if (
-                            name.lower() in story_text_lower
-                            and not QuickValidator.only_embedded_title(name, story_description, language, available_people)
-                        ):
-                            logger.info("Option relationship already appears in story")
-                            continue
-                        # 其他情况记录警告，但不阻止生成
-                        if language == "zh":
-                            issues.append(
-                                f"选项{i+1}中人物「{name}」不在可用人物列表中"
-                            )
-                        else:
-                            issues.append(
-                                f"Option {i+1} character '{name}' not in available people list"
-                            )
+                for name in unverified_relationship_names(
+                    option, story_description or "", available_people, language,
+                ):
+                    issues.append(
+                        f"选项{i+1}中人物「{name}」不在可用人物列表中"
+                        if language == "zh"
+                        else f"Option {i+1} character '{name}' not in available people list"
+                    )
 
         # 3. 检查 effects 数值是否合理
         for i, option in enumerate(event.options):

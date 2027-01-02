@@ -69,7 +69,7 @@ from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
 from src.ai.prose_length import draft_correction, notify_prose_retry
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
-from src.ai.round_options import deliver_approved_round
+from src.ai.round_options import deliver_approved_round, validation_people_names
 from src.ai.story_exceptions import (
     GenerationFailureCode,
     StoryGenerationFailure,
@@ -511,20 +511,7 @@ class StoryGenerator:
         player_state: Optional[Dict[str, Any]],
         character_settings: Optional[Dict[str, Any]],
     ) -> list[str]:
-        """Return the canonical cast plus protagonist for local story validation."""
-        from config.prompts._helpers import _collect_available_people
-
-        names = [
-            str(person.get("name") or "").strip()
-            for person in _collect_available_people(character_settings)
-            if str(person.get("name") or "").strip()
-        ]
-        protagonist_name = resolve_protagonist_name(
-            player_state or {}, character_settings, None
-        )
-        if protagonist_name and protagonist_name not in names:
-            names.append(protagonist_name)
-        return names
+        return validation_people_names(player_state, character_settings)
 
     @staticmethod
     def _canonical_story_for_repeat_check(story: str) -> str:
@@ -879,17 +866,18 @@ class StoryGenerator:
                 )
                 logger.info("Generated %d options", len(event.options))
 
-                # Validate and fix relationship names
-                option_generator.validate_and_fix_relationships(
-                    event, character_settings
-                )
+                # Daily effects have already been normalized against the prompt roster.
+                if not daily_mode:
+                    option_generator.validate_and_fix_relationships(event, character_settings)
 
                 # Validate event quality
                 option_generator.validate_event_quality(event)
                 option_generator.ensure_options_consistency(
                     event=event,
                     story_description=story_text,
-                    available_people=available_people_names,
+                    available_people=validation_people_names(
+                        player_state, character_settings, for_options=True,
+                    ),
                     language=language,
                 )
 
@@ -1219,6 +1207,9 @@ class StoryGenerator:
 
         available_people_names = self._validation_people_names(
             player_state, character_settings
+        )
+        option_people_names = validation_people_names(
+            player_state, character_settings, for_options=True,
         )
         required_people_names: list[str] = []
         for relationship_event in relationship_events or []:
@@ -2445,16 +2436,14 @@ class StoryGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                # Validate relationships
-                option_generator.validate_and_fix_relationships(
-                    event, character_settings
-                )
+                if not daily_mode:
+                    option_generator.validate_and_fix_relationships(event, character_settings)
 
                 # Validate options consistency
                 option_issues = option_generator.validate_options_consistency(
                     event=event,
                     story_description=story_text,
-                    available_people=available_people_names,
+                    available_people=option_people_names,
                     language=language,
                 )
                 emit_diagnostic("story_validation", phase="options", outcome="repairing" if option_issues else "passed",
@@ -2465,7 +2454,7 @@ class StoryGenerator:
                     option_generator.ensure_options_consistency(
                         event=event,
                         story_description=story_text,
-                        available_people=available_people_names,
+                        available_people=option_people_names,
                         language=language,
                     )
 
@@ -2609,7 +2598,7 @@ class StoryGenerator:
                 option_generator=option_generator,
                 player_state=player_state,
                 character_settings=character_settings,
-                available_people=available_people_names,
+                available_people=option_people_names,
                 language=language,
                 history_prefix=history_prefix,
                 generation_tracker=generation_tracker,
