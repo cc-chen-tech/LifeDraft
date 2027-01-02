@@ -747,13 +747,15 @@ test.describe("story101 play experience deterministic acceptance", () => {
     page.on("framenavigated", observeFrameNavigation);
     page.on("load", observeLoad);
 
-    await mobileDock(page).getByRole("button", { name: "保存" }).click();
+    await expect(mobileDock(page).getByRole("button", { name: "保存" })).toHaveCount(0);
+    await expect(mobileDock(page).getByRole("button")).toHaveCount(3);
+    await mobileDock(page).getByRole("button", { name: "历史" }).click();
     await expect(
       fixture(page).getByTestId("play-fixture-action-count"),
     ).toHaveText("1");
     await expect(
       fixture(page).getByTestId("play-fixture-last-action"),
-    ).toHaveText("dock:save");
+    ).toHaveText("dock:history");
     await page.waitForTimeout(100);
 
     expect(api.requests).toEqual([]);

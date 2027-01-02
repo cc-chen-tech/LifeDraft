@@ -199,6 +199,144 @@ describe("StoryListeningExperience", () => {
     return { ...view, onSelectChoice };
   }
 
+  describe("sleep mode", () => {
+    const menu = [{ text: "推开那扇门" }, { text: "留在原地", likely_choice: true }];
+    const toggle = () => screen.getByRole("checkbox", { name: "睡眠模式" });
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    const close = () => fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
+    async function mount(member = true, days: 3 | 5 | 10 | null = null) {
+      voiceApi.getSettings.mockResolvedValue({
+        ...await voiceApi.getSettings(), auto_read_enabled: false, sleep_mode_available: member,
+      });
+      const onChange = jest.fn(), advance = jest.fn(() => true);
+      const view = renderExperience(jest.fn(), { options: menu, sleepMode: { days, onChange, advance } });
+      const audio = await waitFor(() => {
+        expect(document.querySelector("audio")).not.toBeNull();
+        return document.querySelector("audio")!;
+      });
+      return { ...view, audio, onChange, advance };
+    }
+
+    it("keeps access inside reading settings only and never grants it to a nonmember", async () => {
+      const { onChange } = await mount(false);
+      expect(screen.queryByText("睡眠模式")).not.toBeInTheDocument();
+      open();
+      expect(toggle()).toBeDisabled();
+      expect(screen.queryByLabelText("连听天数")).toBeNull();
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it("starts an idle reader on the toggle without changing the ordinary preference", async () => {
+      const { audio, onChange } = await mount();
+      expect(play).not.toHaveBeenCalled();
+      open();
+      expect(toggle()).not.toBeChecked();
+      fireEvent.click(toggle());
+      expect(onChange).toHaveBeenCalledWith(10);
+      expect(play.mock.instances).toContain(audio);
+      expect(screen.getByRole("checkbox", { name: "下一章自动播放" })).not.toBeChecked();
+      expect(voiceApi.updateSettings).not.toHaveBeenCalled();
+    });
+
+    it("awaits a natural ending, preserves completed progress and never prompts between days", async () => {
+      const { audio, advance, onChange } = await mount(true, 10);
+      expect(play.mock.instances).toContain(audio);
+      fireEvent.playing(audio);
+      open();
+      expect(toggle()).toBeChecked();
+      fireEvent.change(screen.getByLabelText("连听天数"), { target: { value: "3" } });
+      expect(onChange).toHaveBeenCalledWith(3);
+      close();
+      fireEvent.wheel(screen.getByRole("button", { name: "第二段故事。" }), { deltaY: 100 });
+      expect(advance).not.toHaveBeenCalled();
+      fireEvent.ended(audio);
+      fireEvent.ended(audio);
+      expect(advance).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ completed: true }));
+    });
+
+    it("lets an explicitly paused reader stay paused and cancels on manual choice", async () => {
+      const { audio, advance, onChange, onSelectChoice } = await mount();
+      fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+      fireEvent.playing(audio);
+      fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
+      play.mockClear();
+      open();
+      fireEvent.click(toggle());
+      expect(play.mock.instances).not.toContain(audio);
+      close();
+      fireEvent.ended(audio);
+      fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(onSelectChoice).toHaveBeenCalledWith(0);
+      expect(advance).not.toHaveBeenCalled();
+    });
+
+    it("ends the run if the next chapter loses membership or cannot load its settings", async () => {
+      const { onChange, advance, unmount } = await mount(false, 10);
+      expect(onChange).toHaveBeenCalledWith(null);
+      expect(play).not.toHaveBeenCalled();
+      expect(advance).not.toHaveBeenCalled();
+      unmount();
+      onChange.mockClear();
+      voiceApi.getSettings.mockRejectedValueOnce(new Error("offline"));
+      renderExperience(jest.fn(), { options: menu, sleepMode: { days: 10, onChange, advance } });
+      expect(await screen.findByText("无法读取朗读设置，请重试")).toBeVisible();
+      expect(onChange).toHaveBeenCalledWith(null);
+      expect(advance).not.toHaveBeenCalled();
+    });
+
+    it("disarms sleep mode if the browser asks for another gesture", async () => {
+      play.mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"));
+      const { onChange, advance } = await mount(true, 3);
+      expect(await screen.findByText("语音已就绪，点播放继续朗读")).toBeVisible();
+      expect(onChange).toHaveBeenCalledWith(null);
+      expect(advance).not.toHaveBeenCalled();
+    });
+
+    it("does not substitute a choice when seeking to the end", async () => {
+      const { audio, advance, onChange } = await mount(true, 5);
+      fireEvent.playing(audio);
+      const seek = screen.getByLabelText("朗读进度");
+      fireEvent.change(seek, { target: { value: seek.getAttribute("max") } });
+      fireEvent.ended(audio);
+      expect(onChange).toHaveBeenCalledWith(null);
+      expect(advance).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("requires the final system utterance to start before choosing (started=%s)", async started => {
+      const { spoken, restore } = captureBrowserNarration();
+      try {
+        voiceApi.getSettings.mockResolvedValue({
+          ...await voiceApi.getSettings(), auto_read_enabled: false, sleep_mode_available: true,
+        });
+        voiceApi.requestReading.mockRejectedValueOnce(new Error("unavailable"));
+        const onChange = jest.fn(), advance = jest.fn(() => true);
+        const reader = (days: 10 | null) => (
+          <StoryListeningExperience context={context} storyText={context.text} options={menu}
+            onSelectChoice={jest.fn()} sleepMode={{ days, onChange, advance }} />
+        );
+        const { rerender } = render(reader(null));
+        fireEvent.click(await screen.findByRole("button", { name: "使用系统朗读" }));
+        open();
+        fireEvent.click(toggle());
+        expect(onChange).toHaveBeenCalledWith(10);
+        rerender(reader(10));
+        close();
+        act(() => spoken[0].onstart?.(new Event("start") as SpeechSynthesisEvent));
+        act(() => spoken[0].onend?.(new Event("end") as SpeechSynthesisEvent));
+        expect(advance).not.toHaveBeenCalled();
+        if (started) act(() => spoken[1].onstart?.(new Event("start") as SpeechSynthesisEvent));
+        act(() => spoken[1].onend?.(new Event("end") as SpeechSynthesisEvent));
+        expect(advance).toHaveBeenCalledTimes(started ? 1 : 0);
+        if (!started) expect(onChange).toHaveBeenLastCalledWith(null);
+      } finally {
+        restore();
+      }
+    });
+  });
+
   it("primes sourced players on a choice even when the first chapter was skipped", async () => {
     play.mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"));
     const view = renderExperience();

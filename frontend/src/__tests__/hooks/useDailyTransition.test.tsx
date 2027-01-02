@@ -43,6 +43,23 @@ describe("useDailyTransition", () => {
     jest.useRealTimers();
   });
 
+  it("releases sleep narration as soon as the next story is confirmed", () => {
+    const { result, rerender } = renderHook(
+      ({ ready }) => useDailyTransition({
+        isDailyTimeline: true,
+        sleepMode: true,
+        phase: ready ? "options" : "generating",
+        storyText: ready ? "第二天的完整故事。" : "",
+        playerState: playerState(),
+      }),
+      { initialProps: { ready: false } },
+    );
+    act(() => { window.dispatchEvent(new CustomEvent("story2:daily-settlement")); });
+    expect(result.current.active).not.toBeNull();
+    rerender({ ready: true });
+    expect(result.current.active).toBeNull();
+  });
+
   it("keeps a fast next story hidden for the full one-second minimum", () => {
     const { result, rerender } = renderHook(
       ({ phase, storyText }) =>

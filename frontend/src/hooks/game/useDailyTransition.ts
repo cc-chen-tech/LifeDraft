@@ -31,12 +31,14 @@ export type DailyTransitionView = ActiveDailyTransition;
 export function useDailyTransition({
   isDailyTimeline,
   hasCurrentOptions = false,
+  sleepMode = false,
   phase,
   storyText,
   playerState,
 }: {
   isDailyTimeline: boolean;
   hasCurrentOptions?: boolean;
+  sleepMode?: boolean;
   phase: Phase;
   storyText: string;
   playerState: PlayerState | null;
@@ -110,9 +112,11 @@ export function useDailyTransition({
   }, [active, beginTransition, hasCurrentOptions, isDailyTimeline, language, phase, playerState]);
 
   useEffect(() => {
-    if (!active || !minimumElapsed) return;
+    // The visual pause is for reading the transition, not a playback cue.
+    // Even in sleep mode wait for the committed text and options.
+    if (!active || (!minimumElapsed && !sleepMode)) return;
     if (phase === "options" && storyText.trim()) setActive(null);
-  }, [active, minimumElapsed, phase, storyText]);
+  }, [active, minimumElapsed, sleepMode, phase, storyText]);
 
   useEffect(() => () => {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);

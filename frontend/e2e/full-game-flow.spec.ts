@@ -268,22 +268,17 @@ test.describe('Full Game Flow - Save and Load', () => {
     await ensureAuthenticated(page, context);
   });
 
-  test('6. Save game flow', async ({ page, context }) => {
+  test('6. Reload restores voice progress without manual saving', async ({ page, context }) => {
     const { gameId, saved, progressURL } = await createGameWithSavedVoiceProgress(context, '存档接口测试角色');
     const monitor = startNetworkMonitoring(page);
 
     await observeSavedProgress(page, saved, progressURL, () => page.goto(`${BASE_URL}/play?gameId=${gameId}`));
 
     const tools = await openPlayTools(page);
-    const saveResponsePromise = page.waitForResponse(response =>
-      /\/api\/games\/\d+\/save$/.test(response.url()) &&
-      response.request().method() === 'POST'
-    );
-    await tools.getByRole('button', { name: '保存游戏', exact: true }).click();
-    const saveResponse = await saveResponsePromise;
+    await expect(tools.getByRole('button', { name: '保存游戏', exact: true })).toHaveCount(0);
+    await tools.getByRole('button', { name: '关闭工具' }).click();
     await waitForNetworkIdle(page);
-
-    expect(saveResponse.ok()).toBeTruthy();
+    expect(monitor.responses.filter(response => new URL(response.url()).pathname.endsWith('/save'))).toHaveLength(0);
     await observeSavedProgress(page, saved, progressURL, () => page.reload());
     // Responses are recorded synchronously: do not race asynchronous body capture
     // or inherit the monitor's unrelated scene-image 502 exclusion.

@@ -343,6 +343,7 @@ async function fetchSSEWithRetry(
 }
 
 interface ChoiceStreamOptions {
+  sleepMode?: boolean;
   signal?: AbortSignal;
   sourceDigest?: string;
   eventId?: string;
@@ -371,6 +372,7 @@ export async function streamChoice(
     credentials: 'include',
     body: JSON.stringify({
       option_index: choiceIndex,
+      ...(options?.sleepMode ? { sleep_mode: true } : {}),
       event_id: options?.eventId,
       revision: options?.revision,
     }),

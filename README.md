@@ -23,6 +23,7 @@ AI 叙事人生模拟游戏：通过多轮事件生成、选择推进、关系�
 - 叙事风格系统（古风/现代/科幻等风格自动匹配）
 - 场景插画与角色/物品/地标收集系统（批量生成、时代一致性约束、人物面部一致性）
 - MiniMax 分段 TTS、[多人配音与角色试听](docs/story-cast.md)、段落起读与按日续播进度
+- 在「朗读设置」中开启[会员睡眠模式](docs/wiki/03-api-and-session.md#睡眠模式)。听完当天故事后自动选推荐项，默认连听 10 天（含今天），也可选 3 天或 5 天
 - 好友系统、角色预设与开场生成功能
 - 成就系统（AchievementEngine）与人生回顾（LifeReview）
 - 4D 资源状态（energy / mood / knowledge / wealth）
@@ -107,6 +108,7 @@ Model Smoke 会以 `daily_opening_used_safe_fallback` 拒绝自动发布。
 - `MINIMAX_TTS_RPM`（默认 `20`，每个后端进程在滚动 60 秒内可发起的章节语音请求数。正在阅读的章节优先，预生成和重试也计入。用完额度时多留 1 秒，减少连接耗时波动的影响。多进程或与其他应用共用账号时请分配额度，并为音色试听留出余量。）
 - `MINIMAX_TIMEOUT_SECONDS`（建议 `180`；真实 TTS 生成可能需要较长时间）
 - `STORY_TTS_AUTO_READ_DEFAULT_ENABLED`（默认 `true`，用户可在播放器中关闭）
+- `STORY_SLEEP_MEMBER_PUBLIC_IDS`（睡眠模式独立名单，逗号分隔的账号公开 ID，留空时无人可用）
 - `ENABLE_*` 叙事与实验开关（feature flags：constraint_harness, narrative_style_engine, creative_enhancement, epic_narrative, model_fallback, truncation_recovery, reactive_compression, parallel_postprocessing, generation_state_tracking）
 
 ### 故事插画

@@ -10,12 +10,10 @@ import {
   Headphones,
   History,
   ImageIcon,
-  Loader2,
   MessageCircle,
   MoreHorizontal,
   Pencil,
   RotateCcw,
-  Save,
   Settings,
   X,
 } from "lucide-react";
@@ -44,7 +42,6 @@ export interface PlayNarrativeStyleOption {
 }
 
 export interface PlayToolsProps {
-  isSaving: boolean;
   isStoryBusy: boolean;
   isViewingHistory: boolean;
   constraintLevel: PlayConstraintLevel;
@@ -54,7 +51,6 @@ export interface PlayToolsProps {
   rewriteDisabled?: boolean;
   rewriteDisabledReason?: string;
   enableSceneImage: boolean;
-  onSave: () => void;
   onOpenHistory: () => void;
   onOpenCollection: () => void;
   onOpenChat: () => void;
@@ -139,7 +135,6 @@ function DailyChapterLengthSetting() {
 }
 
 export function PlayTools({
-  isSaving,
   isStoryBusy,
   isViewingHistory,
   constraintLevel,
@@ -149,7 +144,6 @@ export function PlayTools({
   rewriteDisabled = false,
   rewriteDisabledReason,
   enableSceneImage,
-  onSave,
   onOpenHistory,
   onOpenCollection,
   onOpenChat,
@@ -245,18 +239,6 @@ export function PlayTools({
   const mobileActions = React.useMemo(
     () => [
       {
-        id: "save",
-        label: isSaving ? "保存中" : "保存",
-        icon: isSaving ? (
-          <Loader2 className="h-4 w-4 animate-spin" />
-        ) : (
-          <Save className="h-4 w-4" />
-        ),
-        onSelect: onSave,
-        disabled: isSaving,
-        busy: isSaving,
-      },
-      {
         id: "history",
         label: "历史",
         icon: <History className="h-4 w-4" />,
@@ -279,10 +261,8 @@ export function PlayTools({
       },
     ],
     [
-      isSaving,
       onOpenCollection,
       onOpenHistory,
-      onSave,
       openTools,
       toolsOpen,
     ],
@@ -522,18 +502,6 @@ export function PlayTools({
                       分享我的故事
                     </Button>
                   ) : null}
-                  <Button
-                    type="button"
-                    variant="quiet"
-                    size="touch"
-                    className={toolRowClassName}
-                    disabled={isSaving}
-                    aria-busy={isSaving}
-                    onClick={() => closeBefore(onSave)}
-                  >
-                    <Save className="h-4 w-4" />
-                    保存游戏
-                  </Button>
                   <Button
                     type="button"
                     variant="quiet"

@@ -33,7 +33,6 @@ import {
   Loader2,
   Pencil,
   RotateCcw,
-  Save,
   Trash2,
   FileText,
   Check,
@@ -85,7 +84,6 @@ function getRewriteProgressMessage(status: { phase?: string; message?: string })
 
 interface ChatBarProps {
   gameId: number | null;
-  onSave?: () => void;
   onRegenerate?: () => void;
   storyText?: string;
   onRewriteComplete?: (newStory: string, event?: {
@@ -95,7 +93,6 @@ interface ChatBarProps {
     options?: EventOption[];
     delivery_notice?: StoryDeliveryNotice | null;
   }) => void;
-  isSaving?: boolean;
   isStoryBusy?: boolean;
   isViewingHistory?: boolean;  // ★ 是否在历史回顾模式
   showLauncher?: boolean;
@@ -121,11 +118,9 @@ export interface ChatBarCommand {
  */
 export function ChatBar({
   gameId,
-  onSave,
   onRegenerate,
   storyText = "",
   onRewriteComplete,
-  isSaving = false,
   isStoryBusy = false,
   isViewingHistory = false,
   showLauncher = true,
@@ -905,21 +900,6 @@ export function ChatBar({
         )}
         {showLauncher && (
           <>
-        <Button
-          size="sm"
-          variant="outline"
-          className="text-xs touch-target"
-          onClick={onSave}
-          disabled={isSaving}
-        >
-          {isSaving ? (
-            <Loader2 className="w-3 h-3 mr-1 animate-spin" />
-          ) : (
-            <Save className="w-3 h-3 mr-1" />
-          )}
-          保存
-        </Button>
-
         <Button
           size="sm"
           variant="outline"

@@ -468,6 +468,18 @@ describe('SSE Streaming', () => {
   });
 
   describe('streamChoice', () => {
+    it('marks only hands-free choices and preserves their original menu identity', async () => {
+      for (const sleepMode of [true, false]) {
+        mockFetch.mockResolvedValueOnce({ ok: true, body: createMockStream(['data: [DONE]\n\n']) });
+        await streamChoice(123, 2, {}, { sleepMode, eventId: 'chapter-8', revision: 3, sourceDigest: 'a'.repeat(64) });
+        const call = mockFetch.mock.calls.at(-1)![1];
+        expect(JSON.parse(call.body)).toEqual({
+          option_index: 2, event_id: 'chapter-8', revision: 3, ...(sleepMode ? { sleep_mode: true } : {}),
+        });
+        expect(call.headers['X-Story-Source-SHA256']).toBe('a'.repeat(64));
+      }
+    });
+
     it.each([
       ['normal choice', () => streamChoice(123, 0, {})],
       ['custom choice', () => streamCustomChoice(123, 'wait', {})],

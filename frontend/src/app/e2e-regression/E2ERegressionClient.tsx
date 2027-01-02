@@ -652,7 +652,6 @@ export function E2ERegressionPageContent() {
 
       <ChatBar
         gameId={101}
-        onSave={() => undefined}
         onRegenerate={() => undefined}
         storyText="雨夜码头的旧账册被风吹开。"
         onRewriteComplete={() => undefined}

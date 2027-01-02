@@ -13,17 +13,18 @@ Object.defineProperty(Element.prototype, "scrollTo", {
 
 describe("ChatBar accessibility", () => {
   it("expands chat panel when launcher is clicked", async () => {
-    render(<ChatBar gameId={1} onSave={jest.fn()} />);
+    render(<ChatBar gameId={1} />);
     // ChatBar starts collapsed with launcher button
     const expandBtn = screen.getByLabelText("打开聊天");
     await userEvent.click(expandBtn);
     await waitFor(() => {
       expect(screen.getByTestId("chat-bar-panel")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "保存" })).not.toBeInTheDocument();
     });
   });
 
   it("send button has aria-label", async () => {
-    render(<ChatBar gameId={1} onSave={jest.fn()} />);
+    render(<ChatBar gameId={1} />);
     const expandBtn = screen.getByLabelText("打开聊天");
     await userEvent.click(expandBtn);
     await waitFor(() => {
@@ -32,7 +33,7 @@ describe("ChatBar accessibility", () => {
   });
 
   it("does not leave focusable chat controls in the DOM while a story is busy", () => {
-    render(<ChatBar gameId={1} onSave={jest.fn()} isStoryBusy />);
+    render(<ChatBar gameId={1} isStoryBusy />);
 
     expect(screen.queryByRole("button", { name: "打开聊天" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("chat-bar-launcher")).not.toBeInTheDocument();
