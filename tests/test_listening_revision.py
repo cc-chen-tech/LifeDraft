@@ -387,9 +387,11 @@ def test_sdk_refusal_survives_error_frames_or_a_lost_connection(stop, end):
 
 
 def ownership_edits(draft):
-    edits = {"2": draft.split("\n\n")[1].replace(_BEFORE, _AFTER)}
-    edits.update({str(i): shorter(i) for i in range(3, 31)})
-    return json.dumps(edits, ensure_ascii=False)
+    # Offer no alternative that can bypass the semantic comparison.
+    # This cut is locally plausible, but changes whether the deed was signed.
+    source = draft.split("\n\n")[1]
+    assert source.startswith(_BEFORE)
+    return json.dumps({"2": _AFTER + source[-27:]}, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("decision", [_REVIEW, '{"issues": [], "revision_preserved": false}'])
@@ -646,7 +648,9 @@ def test_paragraph_editor_receives_only_editable_text_and_checks_a_sizeable_cut(
     assert task is not None
     prompt = task.prompt()
     assert _FINAL not in prompt and _TRANSFER not in prompt
-    lines = json.loads(prompt.splitlines()[-1])
+    rows = [s.split("　", 1) for s in prompt.splitlines() if s.startswith("原段号 ")]
+    assert "JSON 对象" in prompt.splitlines()[-1]
+    lines = {label.split()[1]: json.loads(p) for label, p in rows}
     assert lines == {
         str(index): paragraph
         for index, paragraph in enumerate(draft.split("\n\n"), 1)
@@ -700,3 +704,127 @@ def test_a_sufficient_first_cut_leaves_other_accepted_paragraphs_intact():
     expected = draft.split("\n\n")
     expected[indexes[0] - 1] = shorter(indexes[0])
     assert edited == "\n\n".join(expected)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_final_small_overrun_only_edits_the_new_draft_and_still_needs_review(accepted):
+    from src.ai.listening_revision import ListeningRevision
+
+    first, failed, new = manuscript(4863), manuscript(4287), manuscript(3393)
+    table = json.dumps({str(i): shorter(i) for i in range(2, 31)}, ensure_ascii=False)
+    check = _CONFIRMED if accepted else _REVIEW
+    replies = [first, "{}", failed, new, table, check]
+    if accepted:
+        replies.append(_OPTIONS)
+    with round_settings(), round_transport(*replies) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        args["player_state"]["daily_chapter_length"] = "listen"
+        args["generation_tracker"] = tracker
+        task = ListeningRevision.for_draft(new, tracker.budget)
+        edited = task.apply(table)
+        assert edited != new
+        if accepted:
+            story = generate(**args).event_description
+            assert chunks == [story] == [edited]
+        else:
+            with pytest.raises(StoryGenerationFailure):
+                generate(**args)
+            assert not chunks
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (5, 1, int(accepted))
+    assert len(requests) == len(replies)
+    prompts = [r["messages"][1]["content"] for r in requests]
+    assert prompts[4].startswith(task.prompt()) and first not in prompts[4]
+    assert new in prompts[5] and edited in prompts[5]
+    if accepted:
+        assert edited in prompts[6] and new not in prompts[6]
+
+
+@pytest.mark.parametrize("overrun", [70, 1200])
+def test_only_a_small_repairable_gap_spends_a_last_prose_call_on_a_table(overrun):
+    original, missed = manuscript(4900), manuscript(4100)
+    next_draft, compact = manuscript(3200 + overrun), manuscript(2964)
+    last = ["{}"] if overrun == 70 else [compact, _CONFIRMED, _OPTIONS]
+    with round_settings(), round_transport(original, "{}", missed, next_draft, *last) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        args["player_state"]["daily_chapter_length"] = "listen"
+        args["generation_tracker"] = tracker
+        if overrun == 70:
+            with pytest.raises(StoryGenerationFailure):
+                generate(**args)
+            assert not chunks and len(requests) == 5 and tracker.validation_calls == tracker.option_calls == 0
+            assert "原段号" in requests[4]["messages"][1]["content"]
+        else:
+            assert generate(**args).event_description == compact
+            assert next_draft in requests[4]["messages"][1]["content"]
+            assert len(requests) == 7 and chunks == [compact]
+        assert tracker.prose_calls == tracker.budget.prose_call_limit == 5
+
+
+@pytest.mark.parametrize("keys", [("2", "3"), ("3", "2"), ("99999", "3"), ("2", "99999", "3")])
+def test_last_edit_can_skip_a_small_cut_or_an_invalid_duplicate(keys):
+    from src.ai.listening_revision import ListeningRevision
+
+    def passage(prefix, size):
+        return (prefix * size)[:size - 1] + "。"
+
+    short = "母亲在船头叫住了过路的人"
+    long = "林岚拿出压在箱底的船契"
+    lines = ["天亮了。", passage(short, 100), passage(long, 600)]
+    lines += [passage(f"邻村第{i}个人跑向渡口", 79) for i in range(32)]
+    lines.append(passage("船上的人不再作声", 3261 - sum(map(len, lines))))
+    with round_settings():
+        task = ListeningRevision.for_draft("\n\n".join(lines), settings())
+    assert task and task.small_overrun and {2, 3} <= task.editable
+    # Saving 60 leaves 3,201. Saving another 402 would leave 2,799.
+    # Applying the larger edit alone fits the band, irrespective of key order.
+    edits = {"2": passage(short, 40), "3": passage(long, 198), "99999": passage(long, 198)}
+    lines[2] = edits["3"]
+    assert task.apply(json.dumps({k: edits[k] for k in keys})) == "\n\n".join(lines)
+
+
+def test_repeated_paragraph_number_cannot_silently_replace_an_instruction():
+    from src.ai.listening_revision import ListeningRevision
+
+    draft = manuscript(3210)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task and 2 in task.editable
+    value = json.dumps(shorter(2))
+    assert task.apply('{"2": null, "2": ' + value + '}') == draft
+
+
+@pytest.mark.parametrize("other_option", [True, False])
+def test_trim_preserves_a_whole_exchange_when_dropping_a_voice_would_fit(other_option):
+    from src.ai.listening_revision import ListeningRevision
+
+    parts = manuscript(3210).split("\n\n")
+    first = "“钟声响了，先到岸边把人接过来。”"
+    second = "“只有你们两个人可以上船。其他人留下，不要开船。”"
+    size = len(parts[1])
+    parts[1] = first + parts[1][:size - len(first + second) - 1] + "。" + second
+    draft = "\n\n".join(parts)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task and {2, 3} <= task.editable
+    edits = {"2": parts[1][len(first):]}
+    if other_option:
+        edits["3"] = shorter(3)
+        parts[2] = edits["3"]
+    assert task.apply(json.dumps(edits)) == "\n\n".join(parts)
+
+
+def test_trim_prefers_a_narration_cut_over_shortening_a_spoken_condition():
+    from src.ai.listening_revision import ListeningRevision
+
+    parts = manuscript(3210).split("\n\n")
+    quote = "“你带船夫去码头。见着林岚之后，先问清来意，别擅自开船。”"
+    parts[1] = parts[1][:-len(quote)] + quote
+    draft = "\n\n".join(parts)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task and {2, 3} <= task.editable
+    edits = {"2": parts[1].replace(quote, "“你带船夫去码头。”"), "3": shorter(3)}
+    parts[2] = edits["3"]
+    assert task.apply(json.dumps(edits)) == "\n\n".join(parts)
