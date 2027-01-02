@@ -29,7 +29,7 @@ from config.prompts.story_prompts import (
     build_scene_cast_reminder,
     resolve_protagonist_name,
 )
-from src.ai.listening_revision import ListeningRevision
+from src.ai.listening_revision import ListeningRevision, listening_editor_context
 from src.ai.budgets import (
     ABSOLUTE_MAX_NARRATIVE_CHARS,
     GenerationBudgetError,
@@ -1326,7 +1326,10 @@ class StoryGenerator:
                 )
             # Keep the same hard cast constraints after the previous draft on
             # every repair path, without duplicating them in the history prefix.
-            if cast_reminder:
+            # The JSON editor sees only individual passages. Instructions
+            # to return a complete story or introduce a missing actor would
+            # contradict its format. Validate the assembled cast as usual.
+            if cast_reminder and kwargs.get("listening_revision") is None:
                 kwargs["user_prompt"] += cast_reminder
             # Candidate prose stays private until every hard gate and option
             # construction has succeeded. Suppress provider streaming so a
@@ -1998,8 +2001,13 @@ class StoryGenerator:
                         limit_unit = (
                             "character" if narrative_budget.exceeds_absolute_limit(story_text) else "word"
                         )
+                        # The new-chapter prompt includes earlier prose and instructions
+                        # to invent new action. A pure length edit has one source.
+                        context = attempt_prompt
+                        if narrative_budget.listening and hard_shape_issues == ["story_too_long"]:
+                            context = listening_editor_context(player_state, character_settings or {})
                         repair_prompt = _build_targeted_repair_prompt(
-                            attempt_prompt,
+                            context,
                             story_text,
                             ["篇幅超过上限。" if language == "zh" else f"The story is over the {limit_unit} limit."],
                             shape_instruction=instruction,

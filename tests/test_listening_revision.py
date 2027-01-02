@@ -611,3 +611,92 @@ def test_unverified_or_ambiguous_review_cannot_direct_an_edit_of_the_original():
     assert not hint(dimension="temporal\nanother instruction")
     assert not hint(dimension="revision")
     assert not hint(dimension="safety")
+
+
+@pytest.mark.parametrize("length", [3544, 5181])
+def test_listening_compression_uses_the_draft_and_setting_without_replaying_the_writing_task(length):
+    original, edited = manuscript(length), manuscript(2998)
+    previous = "修船师傅提着旧蓑衣，把铜扣在案角搁下。"
+    with round_settings(), round_transport(original, "{}", edited, _CONFIRMED, _OPTIONS, day=2) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        args["generation_tracker"] = tracker
+        args["round_context"] = previous * 120
+        args["player_state"]["daily_chapter_length"] = "listen"
+        result = generate(**args)
+    writer, table, repair, judge, menu = [r["messages"][1]["content"] for r in requests]
+    assert "只输出完整故事" in writer and "只输出完整故事" in repair
+    assert "只输出完整故事" not in table and "原名" in table and "JSON" in table
+    assert previous in writer and previous not in repair
+    assert repair.count(original) == 1 and "2026年上海" in repair
+    assert "聚焦一个场景" not in repair and "写作前的场景规划" not in repair
+    assert f"上一稿实测{length}字" in repair and "3200" in repair
+    assert "原定结尾" in repair and "后果" in repair
+    assert original in judge and edited in judge and edited in menu and original not in menu
+    assert result.event_description == edited and chunks == [edited]
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (3, 1, 1)
+
+
+def test_paragraph_editor_receives_only_editable_text_and_checks_a_sizeable_cut():
+    from src.ai.listening_revision import ListeningRevision
+
+    draft = manuscript(5181)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task is not None
+    prompt = task.prompt()
+    assert _FINAL not in prompt and _TRANSFER not in prompt
+    lines = json.loads(prompt.splitlines()[-1])
+    assert lines == {
+        str(index): paragraph
+        for index, paragraph in enumerate(draft.split("\n\n"), 1)
+        if index in task.editable
+    }
+    assert "30至45字" in prompt and "否定" in prompt
+    # Keep the clock and one whole repetition of the action, omitting
+    # variable-length fragments on either side.
+    replacements = {
+        key: value.partition("，")[0] + "，" + value.split("。")[1] + "。"
+        for key, value in lines.items()
+    }
+    result = task.apply(json.dumps(replacements))
+    assert 2800 <= len("".join(result.split())) <= 3200
+    assert _TRANSFER in result and result.endswith(_FINAL)
+
+
+def test_editor_uses_the_same_protagonist_as_the_writer():
+    from src.ai.listening_revision import listening_editor_context
+
+    context = listening_editor_context({"player_name": "测试123"}, {"identity": {"name": "林岚"}})
+    assert "林岚" in context and "测试123" not in context
+
+
+def test_long_passages_can_meet_the_cut_instructions_without_losing_most_of_their_action():
+    from src.ai.listening_revision import ListeningRevision
+
+    action = "沿岸的村民望着船上那几张陌生的面孔，交头接耳地议论开了。"
+    lines = ["今天是最后一班渡船。"]
+    lines.extend(f"在第{i}处渡口，" + action * 12 for i in range(10))
+    lines.append(_FINAL)
+    draft = "\n\n".join(lines)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task is not None and "三分之一" in task.prompt()
+    edits = {str(i): lines[i - 1].split("，", 1)[0] + "，" + action * 4 for i in task.editable}
+    actual = task.apply(json.dumps(edits, ensure_ascii=False))
+    assert task.minimum <= len("".join(actual.split())) <= task.maximum
+    assert actual.endswith(_FINAL)
+
+
+def test_a_sufficient_first_cut_leaves_other_accepted_paragraphs_intact():
+    from src.ai.listening_revision import ListeningRevision
+
+    draft = manuscript(3210)
+    with round_settings():
+        task = ListeningRevision.for_draft(draft, settings())
+    assert task is not None
+    indexes = sorted(task.editable)
+    edited = task.apply(json.dumps({str(i): shorter(i) for i in indexes}))
+    expected = draft.split("\n\n")
+    expected[indexes[0] - 1] = shorter(indexes[0])
+    assert edited == "\n\n".join(expected)
