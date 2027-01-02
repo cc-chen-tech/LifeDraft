@@ -28,8 +28,13 @@ test('会员上传未完稿后直接进入原阅读器，前文可读且普通�
   const jobId = await receipt.request().headerValue('x-import-id');
   expect(jobId).toMatch(/^[a-f0-9]{32}$/);
   await expect(page).toHaveURL(/\/play$/, {timeout: 30000});
-  await expect(page.getByRole('region', {name:'故事正文'}).getByText(/明早八点要是有人来收钥匙，先看他/).first()).toBeVisible();
-  await expect(page.getByRole('region', {name:'故事正文'}).getByText(/会员功能|导入故事/)).toHaveCount(0);
+  // Production uses the daily reader. A checkout without .env starts in
+  // weekly mode, which displays ordinary current chapters in an article.
+  const dailyReader = page.getByRole('region', {name:'故事正文'});
+  const weeklyReader = page.getByRole('article');
+  const currentReader = dailyReader.or(weeklyReader);
+  await expect(currentReader.getByText(/明早八点要是有人来收钥匙，先看他/).first()).toBeVisible();
+  await expect(currentReader.getByText(/会员功能|导入故事/)).toHaveCount(0);
   const tools = await openPlayTools(page);
   await tools.getByRole('button', {name:'打开历史回顾'}).click();
   const history = page.getByRole('dialog', {name:'历史回顾'});
@@ -44,11 +49,23 @@ test('会员上传未完稿后直接进入原阅读器，前文可读且普通�
   expect(game.current_event.options.filter((o:{likely_choice:boolean}) => o.likely_choice)).toHaveLength(1);
   expect(game.player_state.day_history).toHaveLength(0);
   expect(game.player_state.character_settings.relationships.key_people[0].name).toBe('周叔');
+  const daily = game.player_state.timeline?.version === 2;
   await page.reload();
-  await expect(page.getByRole('region', {name:'故事正文'}).getByText(/明早八点要是有人来收钥匙，先看他/).first()).toBeVisible({timeout:15000});
+  await expect((daily ? dailyReader : weeklyReader).getByText(/明早八点要是有人来收钥匙，先看他/).first()).toBeVisible({timeout:15000});
   const choice = page.getByRole('button', {name:/先检查箱底的票根/});
   if (!await choice.isVisible()) await page.getByRole('button', {name:'查看选项'}).click();
   await choice.click();
+  if (!daily) {
+    await expect.poll(async () => {
+      const saved = await (await page.request.get('/api/games/' + job.game_id)).json();
+      return saved.player_state.round_history[0];
+    }, {timeout: 30000}).toMatchObject({
+      week: 0, round: 0, choice: '先检查箱底的票根',
+      event_description: game.current_event.event_description,
+      story_continuation: expect.stringContaining('我把票根按日期排开'),
+    });
+    return;
+  }
   await expect(page.getByRole('region', {name:'故事正文'}).getByText(/我把票根按日期排开/).first()).toBeVisible({timeout:30000});
   const after = await (await page.request.get('/api/games/' + job.game_id)).json();
   expect(after.player_state.timeline.day_index).toBe(1);

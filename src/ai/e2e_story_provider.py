@@ -43,6 +43,15 @@ _E2E_CONTINUATION_ZH = (
     "主角重新读了一遍纪要，确认没有把推测当作事实，也为第二天可能出现的追问准备了依据。"
 )
 
+_FERRY_CHOICE_ZH = (
+    "我把票根按日期排开，找到父亲失踪那一天的存根。周叔伸手要替我扶住箱子，"
+    "却把指尖压在最后一张票上。我请他松手，木板下面又响了一声。\n\n"
+    "“底板是活的？”我问。周叔没答话，把一枚五分硬币放在我手心里。"
+    "硬币的边沿卡进螺丝的槽口，我拧了半圈，底板就翘了起来。\n\n"
+    "底下压着另一张船票。两张票的号码相同，日期却差了七年。我把票举到灯下，"
+    "对着光慢慢挪动它们。周叔关了灯，又拉开窗帘。河心一盏小灯正朝岸边移来。"
+)
+
 _E2E_CONTINUATION_EN = (
     "The protagonist did not turn the risk into a conclusion immediately. "
     "The meeting notes, interview transcript, and product logs were checked "
@@ -270,6 +279,10 @@ def deterministic_e2e_response(
         return None
     if system_prompt.startswith("你在处理一部小说。"):
         return _ferry_fixture(user_prompt)
+    if (system_prompt.startswith(STORY_CONTINUATION_ZH.replace("第三人称", "第一人称"))
+            and "第三人称" not in user_prompt
+            and all(t in user_prompt for t in ("沿用原故事的第一人称", "先检查箱底的票根", "明早八点"))):
+        return _FERRY_CHOICE_ZH
     if (narrative_budget is not None and "旁白使用第一人称" in system_prompt
             and "第三人称" not in user_prompt and "第三人称" not in system_prompt
             and all(token in user_prompt for token in ("沿用原故事的第一人称", "父亲失踪七年", "先检查箱底的票根"))):
@@ -287,7 +300,7 @@ def deterministic_e2e_response(
         if (
             story_separator
             and constraints_separator
-            and (any(
+            and (candidate.strip() == _FERRY_CHOICE_ZH or any(
                 candidate.strip()
                 == _daily_story_zh(narrative_budget, followup=followup)
                 for followup in (False, True)

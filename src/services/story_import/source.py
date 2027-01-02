@@ -120,7 +120,7 @@ _PDF_GLYPHS.update(
 )
 
 
-def _body_lines(pages: list[str]) -> list[str]:
+def _body_lines(pages: list[str], display_lines: Optional[list[list[int]]]) -> list[str]:
     """Discard only recognizable front/back matter, not a short last line."""
     lines: list[str] = []
     header = ""
@@ -128,6 +128,24 @@ def _body_lines(pages: list[str]) -> list[str]:
         if not page.strip():
             continue
         rows = [line.strip() for line in page.translate(_PDF_GLYPHS).strip().splitlines()]
+        # A short first line can just be wrapped prose. Join a separate
+        # subtitle only with explicit typographic evidence on this page.
+        if display_lines:
+            for index in display_lines[i - 1]:
+                if not 0 < index < len(rows) - 1 or not _HEADING.fullmatch(rows[index - 1]):
+                    continue
+                label = rows[index]
+                following = rows[index + 1]
+                if (
+                    0 < len(label) <= 15
+                    and not _HEADING.match(label)
+                    and not _HEADING.match(following)
+                    and not _PAGE.fullmatch(following)
+                    and following != str(i)
+                    and not re.search(r"[。！？；，：“”.,!?\d]", label)
+                ):
+                    rows[index - 1] += " " + label
+                    rows[index] = ""
         for pos in (0, -1):
             if rows and (_PAGE.fullmatch(rows[pos]) or (len(rows) > 1 and rows[pos] == str(i))):
                 rows.pop(pos)
@@ -168,27 +186,19 @@ def _body_lines(pages: list[str]) -> list[str]:
     return lines
 
 
-def pdf_chapters(pages: list[str]) -> list[Chapter]:
-    lines = _body_lines(pages)
+def pdf_chapters(
+    pages: list[str], *, display_lines: Optional[list[list[int]]] = None
+) -> list[Chapter]:
+    lines = _body_lines(pages, display_lines)
     chapters: list[Chapter] = []
     title = ""
     body: list[str] = []
-    for position, line in enumerate(lines):
+    for line in lines:
         match = _HEADING.match(line)
         if match and len(line) <= 90 and not re.search(r"[。！？；，]", line):
             if title or any(body):
                 chapters.append(Chapter(title or "开篇", _prose(body)))
             title, body = line, []
-        elif (
-            title
-            and not body
-            and _HEADING.fullmatch(title)
-            and 0 < len(line) <= 15
-            and position + 1 < len(lines)
-            and not _HEADING.match(lines[position + 1])
-            and not re.search(r"[。！？；，：“”.,!?\d]", line)
-        ):
-            title += " " + line
         else:
             body.append(line)
     if title or body:
@@ -224,4 +234,7 @@ def read_pdf(raw: bytes) -> list[Chapter]:
         raise ImportProblem(TOO_LONG)
     if result.returncode:
         raise ImportProblem(NO_TEXT)
-    return pdf_chapters(json.loads(result.stdout))
+    pages = json.loads(result.stdout)
+    return pdf_chapters(
+        [page["text"] for page in pages], display_lines=[page["display"] for page in pages]
+    )

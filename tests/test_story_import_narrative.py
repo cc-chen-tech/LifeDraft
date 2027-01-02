@@ -202,6 +202,39 @@ def test_imported_voice_survives_all_mandatory_writing_rules(language, quality):
         assert ("第一人称" if language == "zh" else "first-person") in prompt
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("voice", ["first", "second"])
+def test_immediate_and_custom_choice_keep_original_narrator(language, voice):
+    from config.prompts.story_prompts import (
+        get_custom_choice_result_prompt,
+        get_result_generation_prompt,
+        get_round_event_prompt,
+        get_story_only_prompt,
+    )
+    from src.game.prior_narrative import narrative_person
+
+    state = {
+        "player_name": "Ana",
+        "prior_narrative": {
+            "memory": "The last boat",
+            "perspective": voice,
+            "carry": "old unfinished line",
+        },
+    }
+    result = get_result_generation_prompt("The bell rang.", "Stop", {}, language, player_state=state)
+    custom = get_custom_choice_result_prompt({}, state, language)
+    for prompt in (result, custom):
+        assert narrative_person(voice, language) in prompt
+        assert all(rule not in prompt for rule in ("第三人称", "third person", "third-person"))
+    for context in (
+        result,
+        get_round_event_prompt(state, language, 1, ""),
+        get_story_only_prompt(state, language),
+    ):
+        assert "The last boat" in context
+        assert "old unfinished line" not in context
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_first_person_rewrite_keeps_the_original_voice_and_does_not_reject_it(partial):
     from src.ai.story_rewriter import StoryRewriter

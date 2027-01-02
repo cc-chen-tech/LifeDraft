@@ -54,6 +54,36 @@ def test_pdf_reads_real_pages_through_incomplete_last_sentence_not_page_number()
     assert chapters[-1].title == "Chapter 2 The bell"
 
 
+def test_pdf_bare_heading_never_swallows_a_wrapped_first_sentence():
+    from src.services.story_import.source import pdf_chapters, read_pdf
+
+    (english,) = read_pdf(pdf_bytes(["Chapter 1", "I took the", "key from the desk."]))
+    assert english.title == "Chapter 1"
+    assert english.text == "I took the key from the desk."
+    (chinese,) = pdf_chapters(["第一章\n我从桌上拿起\n那把生锈的钥匙。"])
+    assert chinese.title == "第一章"
+    assert chinese.text == "我从桌上拿起那把生锈的钥匙。"
+    # Body type can be larger than a page number too.
+    (split,) = pdf_chapters(
+        ["第一章\n我从桌上拿起\n第 1 页", "那把生锈的钥匙。"], display_lines=[[1], []]
+    )
+    assert split.title == "第一章"
+    assert split.text == chinese.text
+
+
+def test_real_pdf_retains_display_titles_and_every_first_sentence():
+    from pathlib import Path
+
+    from src.services.story_import.source import read_pdf
+
+    chapters = read_pdf(Path("frontend/e2e/fixtures/huishuidu.pdf").read_bytes())
+    assert [c.title for c in chapters] == ["第一章 最后一班", "第二章 缺角", "第三章 失物"]
+    assert chapters[0].text.startswith("父亲失踪的第七年，镇上要拆回水渡了。")
+    assert chapters[1].text.startswith("我拔了笔帽，笔尖悬在那个")
+    assert chapters[2].text.startswith("铃还在响，婆婆先把伞收了。")
+    assert chapters[2].text.endswith("明早八点要是有人来收钥匙，")
+
+
 def test_pdf_chinese_wrap_titles_and_footers_do_not_drop_content():
     from src.services.story_import.source import pdf_chapters
 
@@ -62,7 +92,8 @@ def test_pdf_chinese_wrap_titles_and_footers_do_not_drop_content():
             "回水渡 未完稿 01 / 02\n第一章\n最后一班\n父亲失踪的第七年，镇上要拆回水\n渡了。\n我一直没走。",
             "回水渡 未完稿 02 / 02\n第二章 缺角\n他问：“明早八点要是有人来收钥匙，\n第 2 页",
             "",
-        ]
+        ],
+        display_lines=[[2], [], []],
     )
     assert [c.title for c in chapters] == ["第一章 最后一班", "第二章 缺角"]
     assert chapters[0].text == "父亲失踪的第七年，镇上要拆回水渡了。\n\n我一直没走。"

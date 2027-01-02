@@ -20,6 +20,7 @@ from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, AuxiliaryBudget, bind
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
+from src.game.prior_narrative import narrative_person, perspective_of, prior_context
 from src.observability.story_policy_shadow import observe_story, shadow_source
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,11 @@ class StoryService:
             )
 
             sys_prompt = get_system_prompt("story_continuation", self.language)
+            voice = perspective_of(player_state or {})
+            if voice != "third":
+                sys_prompt = sys_prompt.replace(
+                    "第三人称", narrative_person(voice, self.language)
+                ).replace("third-person", f"{voice}-person")
             with shadow_source("custom_choice" if is_custom else "choice"):
                 continuation = self._continuation_draft(
                     prompt, sys_prompt, generation_tracker, 0.8, status_callback
@@ -154,6 +160,7 @@ class StoryService:
                     continuation=continuation,
                     character_settings=character_settings or {},
                     player_name=str((player_state or {}).get("player_name") or "").strip(),
+                    perspective=voice,
                     original_prompt=prompt,
                     sys_prompt=sys_prompt,
                     status_callback=status_callback,
@@ -202,6 +209,7 @@ class StoryService:
         status_callback: Optional[Callable[[str], None]] = None,
         *,
         allow_retry: bool = True,
+        perspective: str = "third",
     ) -> str:
         """Fast local validation for post-choice story continuations."""
         if not continuation:
@@ -222,6 +230,7 @@ class StoryService:
             character_settings=character_settings,
             available_people=available_people_names,
             language=self.language,
+            perspective=perspective,
         )
 
         def observe_quick(text: str, action: str) -> None:
@@ -273,6 +282,7 @@ class StoryService:
             character_settings=character_settings,
             available_people=available_people_names,
             language=self.language,
+            perspective=perspective,
         )
         if retry_result.passed:
             observe_quick(retry_continuation, "accept")
@@ -425,6 +435,7 @@ class StoryService:
         self._quick_validate_and_retry_continuation(
             revised, character_settings, state.player_name or "", original_prompt,
             sys_prompt, generation_tracker, allow_retry=False,
+            perspective=perspective_of(state.to_dict()),
         )
         if stops.blocks(revised) or judge(revised).has_critical_issues:
             raise StoryContinuationFailure("Choice revision failed consistency validation")
@@ -559,6 +570,9 @@ class StoryService:
             custom_text=sanitized_custom_text,
             language=self.language,
         )
+        history = prior_context(current_state.get("prior_narrative"), 1, self.language)
+        if history:
+            user_prompt = history + "\n\n" + user_prompt
 
         last_error = None
         attempts = 2
@@ -701,6 +715,7 @@ class StoryService:
                     validation_error = self._validate_custom_choice_result_story(
                         result,
                         character_settings or {},
+                        perspective=perspective_of(current_state),
                     )
                     observe_story(
                         result.get("story_continuation", ""), entry="custom_choice", phase="quick",
@@ -731,6 +746,8 @@ class StoryService:
         self,
         result: Dict[str, Any],
         character_settings: Dict[str, Any],
+        *,
+        perspective: str = "third",
     ) -> str:
         """Return a consistency error for generated custom-choice story JSON."""
         story = str(result.get("story_continuation") or "").strip()
@@ -750,6 +767,7 @@ class StoryService:
             character_settings=character_settings,
             available_people=available_people_names,
             language=self.language,
+            perspective=perspective,
         )
         if validation.passed:
             return ""
