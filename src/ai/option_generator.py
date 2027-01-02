@@ -121,17 +121,17 @@ def _is_generic_option(text: str, language: str) -> bool:
 
 
 def unverified_relationship_names(
-    option: EventOption, story: str, available_people: list[str], language: str,
+    scores: dict[str, int], story: str, available_people: list[str], language: str,
 ) -> list[str]:
     """Use the same evidence for repair, screening and final validation."""
-    normalized = story.lower()
+    normalized = story.casefold()
     return [
         name
-        for name in option.effects.get("relationships", {})
+        for name in scores
         if name not in available_people
         and name not in GENERIC_CHARACTER_NAMES
         and (
-            name.lower() not in normalized
+            name.casefold() not in normalized
             or QuickValidator.only_embedded_title(name, story, language, available_people)
         )
     ]
@@ -330,14 +330,11 @@ class OptionGenerator:
                         daily_mode=daily_mode,
                         repair_recommendation=recovery is not None,
                     )
-                    if effect_check is not None:
-                        self.normalize_option_relationships(
-                            parsed_options, character_settings,
-                            known_recipients=effect_check.available_people if daily_mode else None,
-                        )
-                        if daily_mode and effect_check.repair_relationship_effects(parsed_options):
-                            note_option_repair()
+                    if daily_mode and effect_check is not None:
+                        parsed_options = effect_check.prepare_daily_options(parsed_options, player_state)
                     if recovery is not None:
+                        if not daily_mode:
+                            self.normalize_option_relationships(parsed_options, character_settings)
                         parsed_options = recovery.screen(parsed_options)
                     if daily_mode and len(retained_options) == display_budget.option_count:
                         flags = [
@@ -944,8 +941,6 @@ class OptionGenerator:
     def normalize_option_relationships(
         options: List[EventOption],
         character_settings: Optional[Dict[str, Any]],
-        *,
-        known_recipients: Optional[List[str]] = None,
     ) -> None:
         if not character_settings:
             return
@@ -975,7 +970,7 @@ class OptionGenerator:
                     fixed_relationships = {}
                     for name, value in relationships.items():
                         # Check if name is valid
-                        if name in valid_names or (known_recipients and name in known_recipients):
+                        if name in valid_names:
                             fixed_relationships[name] = value
                         else:
                             found_match = False
@@ -1106,7 +1101,7 @@ class OptionGenerator:
         if available_people:
             for i, option in enumerate(event.options):
                 for name in unverified_relationship_names(
-                    option, story_description or "", available_people, language,
+                    option.effects.get("relationships", {}), story_description or "", available_people, language,
                 ):
                     issues.append(
                         f"选项{i+1}中人物「{name}」不在可用人物列表中"

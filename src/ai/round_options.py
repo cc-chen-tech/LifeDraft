@@ -58,6 +58,34 @@ def validation_people_names(
     return names
 
 
+def _daily_scores(
+    scores: dict[str, int], people: list[str], names: dict[str, set[str]],
+    roles: dict[str, set[str]], hidden: str,
+) -> dict[str, int]:
+    """Exact keys outrank spelling variants, then unique whole roles. Never sum aliases."""
+    candidates: dict[str, dict[int, set[int]]] = {}
+    for key, delta in scores.items():
+        folded = key.casefold()
+        if key in people:
+            recipient, rank = key, 0
+        elif folded in names or folded in roles:
+            matches = names.get(folded) or roles[folded]
+            if len(matches) != 1:
+                continue
+            recipient, rank = next(iter(matches)), 1 if folded in names else 2
+        else:
+            # An open cast can also be supported by an unambiguous mention in the story.
+            recipient, rank = key, 0
+        if recipient != hidden:
+            candidates.setdefault(recipient, {}).setdefault(rank, set()).add(delta)
+    resolved = {}
+    for name, ranks in candidates.items():
+        best = ranks[min(ranks)]
+        if len(best) == 1:
+            resolved[name] = next(iter(best))
+    return resolved
+
+
 @dataclass
 class RoundOptionRecovery:
     """Only this request owns the decision to keep, replace or fill each slot."""
@@ -70,25 +98,55 @@ class RoundOptionRecovery:
     rejected: set[str] = field(default_factory=set, repr=False)
     fallback_count: int = 0
 
-    def repair_relationship_effects(self, options: list[EventOption]) -> int:
-        """Drop only unsupported deltas when the remaining action stands on its own."""
-        repaired = 0
+    def prepare_daily_options(
+        self, options: list[EventOption], state: dict[str, Any],
+    ) -> list[EventOption]:
+        """Keep safe actions. Only an unusable action needs a new menu slot."""
+        from config.prompts._helpers import _collect_available_people
+        from config.prompts.story_prompts import resolve_protagonist_name
+        from src.observability.story_delivery import note_option_repair
+
+        cast = _collect_available_people(self.character_settings)
+        hero = resolve_protagonist_name(state, self.character_settings, None)
+        # The hero is valid in a label. A derived namesake card cannot receive a
+        # score unless the author has declared that other person independently.
+        hidden = hero if not any(str(p.get("name")).strip() == hero for p in cast) else ""
+        names: dict[str, set[str]] = {}
+        roles: dict[str, set[str]] = {}
+        for name in self.available_people:
+            names.setdefault(name.casefold(), set()).add(name)
+        for person in cast:
+            role = str(person.get("role") or "").strip().casefold()
+            name = str(person.get("name") or "").strip()
+            if role and name in self.available_people:
+                roles.setdefault(role, set()).add(name)
+
+        usable = []
         for option in options:
-            missing = unverified_relationship_names(
-                option, self.story, self.available_people, self.language,
-            )
-            if not missing:
+            scores = option.effects.get("relationships")
+            if not scores:
+                usable.append(option)
                 continue
-            effects = dict(option.effects)
-            valid = {k: v for k, v in effects.pop("relationships").items() if k not in missing}
-            if valid:
-                effects["relationships"] = valid
-            # A correction cannot make a blank, unsafe or invented action playable.
+            resolved = _daily_scores(scores, self.available_people, names, roles, hidden)
+            for key in unverified_relationship_names(
+                resolved, self.story, self.available_people, self.language,
+            ):
+                del resolved[key]
+            effects = dict(option.effects, relationships=resolved)
+            if not resolved:
+                del effects["relationships"]
             candidate = option.model_copy(update={"effects": effects})
-            if self._rejection(candidate) is None:
-                option.effects = effects
-                repaired += len(missing)
-        return repaired
+            if len(resolved) < len(scores):
+                # Never turn a named but unverified action into a playable blank,
+                # or ignore an unsafe label because the remaining scores look fine.
+                reason = self._rejection(candidate) if effects else "option_cast"
+                if reason:
+                    self.reasons.append(reason)
+                    self.rejected.add(option.text)
+                    continue
+                note_option_repair()
+            usable.append(candidate)
+        return usable
 
     def screen(self, options: list[EventOption]) -> list[EventOption]:
         usable = []
@@ -113,7 +171,9 @@ class RoundOptionRecovery:
             return "option_unsafe"
         if not option.effects:
             return "option_effect_format"
-        if unverified_relationship_names(option, self.story, self.available_people, self.language):
+        if unverified_relationship_names(
+            option.effects.get("relationships", {}), self.story, self.available_people, self.language,
+        ):
             return "option_cast"
         check = quick_validate_story(
             text, self.character_settings, self.available_people, language=self.language

@@ -6,7 +6,6 @@ import pytest
 
 from config.feature_flags import set_feature
 from src.ai.models import EventOption
-from src.ai.option_generator import OptionGenerator
 from src.ai.round_options import RoundOptionRecovery
 from src.game.round.daily_choice_processor import project_daily_choice
 from src.game.state import PlayerState
@@ -109,7 +108,7 @@ def test_a_repair_does_not_turn_an_unsafe_label_or_empty_effect_into_an_option()
         EventOption(text="当面归还相册", effects={"relationships": {extra: -2}}),
         EventOption(text="点击结束回合", effects={"energy": 1, "relationships": {extra: -1}}),
     ]
-    menu.repair_relationship_effects(options)
+    assert not menu.prepare_daily_options(options, {"player_name": "林岚"})
     assert not menu.screen(options)
     assert all(extra in o.effects["relationships"] for o in options)
 
@@ -119,7 +118,7 @@ def test_cast_and_existing_story_evidence_remain_valid_when_a_sibling_delta_is_r
     option = EventOption(
         text="当面归还收据", effects={"relationships": {"陈平": 1, "平医生": 4, "周谨": 2}}
     )
-    menu.repair_relationship_effects([option])
+    (option,) = menu.prepare_daily_options([option], {"player_name": "林岚"})
     assert option.effects == {"relationships": {"陈平": 1, "周谨": 2}}
     assert menu.screen([option]) == [option]
 
@@ -129,10 +128,9 @@ def test_canonical_recipient_and_known_role_survive_the_same_repair():
     settings = {"relationships": {"key_people": people}}
     menu = RoundOptionRecovery("底片找到了。", "zh", settings, ["林岚", "周谨"])
     option = EventOption(text="把底片交还", effects={"relationships": {"老同学": 2, "摄影助理": 1}})
-    OptionGenerator.normalize_option_relationships([option], settings)
-    assert menu.repair_relationship_effects([option]) == 1
+    (option,) = menu.prepare_daily_options([option], {"player_name": "林岚"})
     assert option.effects == {"relationships": {"周谨": 2}}
-    assert menu.repair_relationship_effects([option]) == 0
+    assert menu.prepare_daily_options([option], {"player_name": "林岚"}) == [option]
 
 
 @pytest.mark.parametrize("protected", [False, True])
@@ -188,3 +186,140 @@ def test_only_saved_names_offered_by_the_menu_receive_their_own_effect(protected
         )
         projected = project_daily_choice(state, event, option_index=0)
         assert projected.state.relationships == {extra: int(offered), name: 50}
+
+
+def _menu(first, effects, last):
+    return json.dumps(
+        {
+            "options": [
+                {"text": first, "effects": effects},
+                {"text": "把相册寄给家属", "effects": {"knowledge": 1}, "likely_choice": True},
+                {"text": last, "effects": {"energy": -1}},
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.mark.parametrize("path", ["edit", "round", "protected"])
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_failed_effect_repair_replaces_just_one_choice_before_publication(path, unsafe):
+    story = "林岚在旧仓库找到相册，家属提出索还相册，报馆也想收购。"
+    first = "请张医生归还相册" if unsafe else "在报馆公开相册"
+    effects = {"relationships": {"陌生姓名": 2}}
+    if unsafe:
+        effects["mood"] = 1
+    reply = _menu(first, effects, "把相册交到馆藏室")
+    supplement = '{"options":[{"text":"先核对相册里的落款","effects":{"mood":1}}]}'
+    initial = [] if path == "edit" else [story, '{"issues":[],"should_retry":false}']
+    with round_settings(), round_transport(*initial, reply, supplement) as session:
+        set_feature("protect_narrative_candidates", path == "protected")
+        generate, args, tracker, requests, _ = session
+        if path == "edit":
+            event = args["option_generator"].generate_options_only(
+                story,
+                args["player_state"],
+                args["character_settings"],
+                generation_tracker=tracker,
+                allow_contextual_fallback=False,
+            )
+        else:
+            event = generate(**args)
+        assert len(requests) == 2 + len(initial)
+        assert tracker.option_calls == 2 and tracker.prose_calls == int(bool(initial))
+        assert event.event_description == story
+        assert [o.text for o in event.options] == [
+            "把相册寄给家属", "把相册交到馆藏室", "先核对相册里的落款",
+        ]
+        assert [o.likely_choice for o in event.options] == [True, False, False]
+        assert all("relationships" not in o.effects for o in event.options)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize(
+    "deltas,second,expected",
+    [
+        ({"陈平": 1, "平医生": 4}, False, {"陈平": 1}),
+        ({"平医生": 4, "陈平": 1}, False, {"陈平": 1}),
+        ({"陈平": 1, "医生": 4}, False, {"陈平": 1}),
+        ({"张医生": 4}, False, {}),
+        ({"医生": 2}, False, {"陈平": 2}),
+        ({"医生": 2}, True, {}),
+        ({"陈平": 1, "医生": 4}, True, {"陈平": 1}),
+    ],
+)
+def test_daily_scores_only_resolve_whole_unambiguous_roles_without_overwriting_names(
+    protected, deltas, second, expected
+):
+    story = "林岚请陈平医生安排手术，替家人缴清费用，随后收拾好相册。"
+    people = [{"name": "陈平", "role": "医生"}]
+    if second:
+        people.append({"name": "周谨", "role": "医生"})
+    reply = _menu("当面核对单据", {"mood": 1, "relationships": deltas}, "带家人回去休息")
+    with round_settings(), round_transport(story, '{"issues":[],"should_retry":false}', reply) as session:
+        set_feature("protect_narrative_candidates", protected)
+        generate, args, tracker, requests, _ = session
+        args["character_settings"]["relationships"] = {"key_people": people}
+        event = generate(**args)
+        assert event.options[0].text == "当面核对单据"
+        assert event.options[0].effects == {"mood": 1, **({"relationships": expected} if expected else {})}
+        assert tracker.option_calls == 1 and len(requests) == 3
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("source", ["hidden", "key", "family"])
+def test_daily_scores_distinguish_hero_from_explicit_namesake_even_in_main_scene(protected, source):
+    story = "林岚找回了旧相册，决定先把收据送到报馆。"
+    reply = _menu("林岚亲自递交收据", {"mood": 1, "relationships": {"林岚": 3}}, "请人代送原件")
+    with round_settings(), round_transport(story, '{"issues":[],"should_retry":false}', reply) as session:
+        set_feature("protect_narrative_candidates", protected)
+        generate, args, tracker, requests, _ = session
+        args["player_state"]["relationships"] = {"林岚": 50, "林岚雨": 51}
+        namesake = {"name": "林岚", "role": "掌柜"}
+        if source == "family":
+            args["character_settings"]["family"] = {"family_members": [namesake]}
+        if source == "key":
+            args["character_settings"]["relationships"] = {"key_people": [namesake]}
+        event = generate(**args)
+        assert event.options[0].text == "林岚亲自递交收据"
+        assert event.options[0].effects == (
+            {"mood": 1} if source == "hidden" else {"mood": 1, "relationships": {"林岚": 3}}
+        )
+        assert len(requests) == 3 and tracker.option_calls == 1
+
+
+def test_weekly_screen_retains_unicode_case_insensitive_evidence():
+    menu = RoundOptionRecovery("Mara gave the album to Weiß.", "en", None, ["Mara"])
+    option = EventOption(text="Bring receipts to the shop", effects={"relationships": {"WEISS": 2}})
+    assert menu.screen([option]) == [option]
+
+
+@pytest.mark.parametrize(
+    "scores,expected",
+    [
+        ({"leon": 1, "Doctor": 4}, {"Leon": 1}),
+        ({"Doctor": 4, "LEON": 1}, {"Leon": 1}),
+        ({"leon": 2, "LEON": -2}, {}),
+        ({"LEON": -2, "leon": 2}, {}),
+        ({"LEON": 2, "leon": 2}, {"Leon": 2}),
+        ({"Doctor": 2, "Leon": -1}, {"Leon": -1}),
+    ],
+)
+def test_alias_order_cannot_decide_the_delta_or_disqualify_a_sibling(scores, expected):
+    settings = {"relationships": {"key_people": [{"name": "Leon", "role": "doctor"}]}}
+    story, _, _, labels = CASES["en"]
+    options = [
+        {"text": labels[0], "effects": {"mood": 1, "relationships": scores}, "likely_choice": True},
+        {"text": labels[1], "effects": {"relationships": {"LEON": 3}}},
+        {"text": labels[2], "effects": {"energy": 1}},
+    ]
+    with round_settings(), round_transport(json.dumps({"options": options}), language="en") as session:
+        _, args, tracker, requests, _ = session
+        event = args["option_generator"].generate_options_only(
+            story, args["player_state"], settings, language="en",
+            generation_tracker=tracker, allow_contextual_fallback=False,
+        )
+        assert event.options[0].effects == {"mood": 1, **({"relationships": expected} if expected else {})}
+        assert event.options[1].effects == {"relationships": {"Leon": 3}}
+        assert [o.text for o in event.options] == labels
+        assert len(requests) == tracker.option_calls == 1
