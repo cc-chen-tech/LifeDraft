@@ -33,9 +33,13 @@ from src.ai.budgets import (
 )
 
 
+class AIResponseRefusedError(ValueError):
+    """An explicit provider refusal cannot be repaired by requesting new prose."""
+
+
 # The client already owns backoff, model changes and token negotiation.
 # A caller may ask for better content, but cannot restart a failed transport.
-PROVIDER_STOP_ERRORS = (openai.APIError, HTTPTimeout, TimeoutError, GenerationBudgetError)
+PROVIDER_STOP_ERRORS = (openai.APIError, HTTPTimeout, TimeoutError, GenerationBudgetError, AIResponseRefusedError)
 
 
 def _retry_after(error: openai.APIStatusError) -> Optional[float]:
