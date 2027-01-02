@@ -828,3 +828,76 @@ def test_trim_prefers_a_narration_cut_over_shortening_a_spoken_condition():
     edits = {"2": parts[1].replace(quote, "“你带船夫去码头。”"), "3": shorter(3)}
     parts[2] = edits["3"]
     assert task.apply(json.dumps(edits)) == "\n\n".join(parts)
+
+
+@pytest.mark.parametrize("check", [_CONFIRMED, _REVIEW, json.dumps({"revision_preserved": False, "issues": []})])
+def test_last_prose_slot_finishes_a_close_compression_and_compares_with_the_first_draft(check):
+    from src.ai.listening_revision import ListeningRevision
+
+    # One earlier writing call has already been charged. A new chapter will
+    # not fit in the final slot if it needs another length repair.
+    first = manuscript(3404)
+    almost = manuscript(3285, final="母亲站在堤岸上，渡口只剩下林岚。")
+    table = json.dumps({str(i): shorter(i) for i in range(2, 31)}, ensure_ascii=False)
+    approved = check == _CONFIRMED
+    replies = [first, "{}", almost, table, check] + ([_OPTIONS] if approved else [])
+    with round_settings(), round_transport(*replies) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        tracker.consume("prose")
+        args["generation_tracker"] = tracker
+        args["player_state"]["daily_chapter_length"] = "listen"
+        task = ListeningRevision.for_draft(almost, tracker.budget)
+        assert task is not None and task.small_overrun
+        expected = task.apply(table)
+        assert expected != almost
+        if approved:
+            assert generate(**args).event_description == expected
+            assert chunks == [expected]
+        else:
+            with pytest.raises(StoryGenerationFailure):
+                generate(**args)
+            assert not chunks
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (5, 1, int(approved))
+    assert len(requests) == len(replies)
+    prompts = [request["messages"][1]["content"] for request in requests]
+    assert prompts[3].startswith(task.prompt()) and first not in prompts[3]
+    assert first in prompts[4] and expected in prompts[4] and almost not in prompts[4]
+    assert "revision_preserved" in prompts[4]
+    if approved:
+        assert expected in prompts[5] and first not in prompts[5]
+
+
+@pytest.mark.parametrize("failed", ["{}", 403, (_OPTIONS, "content_filter"), (_OPTIONS, "length")])
+def test_failed_final_cut_does_not_publish_the_intermediate_text_or_spend_a_sixth_call(failed):
+    with round_settings(), round_transport(manuscript(3404), "{}", manuscript(3285), failed) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        tracker.consume("prose")
+        args["generation_tracker"] = tracker
+        args["player_state"]["daily_chapter_length"] = "listen"
+        with pytest.raises(StoryGenerationFailure):
+            generate(**args)
+    assert not chunks and len(requests) == 4
+    assert "原段号" in requests[-1]["messages"][1]["content"]
+    assert tracker.prose_calls == 5 and tracker.validation_calls == tracker.option_calls == 0
+
+
+@pytest.mark.parametrize("initial,second", [(3300, 3300), (3300, 3302), (4720, 3701)])
+def test_a_stalled_or_large_compression_does_not_repeat_the_same_edit(initial, second):
+    draft = manuscript(initial)
+    recovered = manuscript(2911)
+    replies = [draft, "{}", manuscript(second), recovered, _REVIEW, _OPTIONS]
+    with round_settings(), round_transport(*replies) as session:
+        generate, args, _, requests, chunks = session
+        tracker = GenerationCallTracker(settings())
+        tracker.consume("prose")
+        args["generation_tracker"] = tracker
+        args["player_state"]["daily_chapter_length"] = "listen"
+        assert generate(**args).event_description == recovered
+    assert len(requests) == len(replies)
+    assert "原段号" in requests[1]["messages"][1]["content"]
+    assert "原段号" not in requests[3]["messages"][1]["content"]
+    assert recovered in requests[-1]["messages"][1]["content"]
+    assert chunks == [recovered]
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (5, 1, 1)
