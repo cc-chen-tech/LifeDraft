@@ -16,7 +16,7 @@ from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.option_generator import RESOURCE_EFFECT_LIMIT, OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_user_choice
-from src.ai.quick_validator import quick_validate_story
+from src.ai.quick_validator import QuickValidator, quick_validate_story
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.game.constants import GENERIC_CHARACTER_NAMES
 from src.game.effects import RESOURCE_EFFECT_KEYS
@@ -67,7 +67,10 @@ class RoundOptionRecovery:
             if (
                 name not in self.available_people
                 and name not in GENERIC_CHARACTER_NAMES
-                and name.casefold() not in self.story.casefold()
+                and (
+                    name.casefold() not in self.story.casefold()
+                    or QuickValidator.only_embedded_title(name, self.story, self.language, self.available_people)
+                )
             ):
                 return "option_cast"
         check = quick_validate_story(
