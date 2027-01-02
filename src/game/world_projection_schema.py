@@ -5,14 +5,35 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from config.feature_flags import get_feature
 from src.game.world_projection_coverage import detect_world_change_signals
 
 WORLD_PROJECTION_SCHEMA_VERSION = 1
 WORLD_PROJECTION_PROMPT_VERSION = "daily-world-projection-v1"
+
+
+_observed_only: ContextVar[Optional[bool]] = ContextVar("observed_only", default=None)
+
+
+def observed_projection_only() -> bool:
+    active = _observed_only.get()
+    return get_feature("daily_projection_observed_only") if active is None else active
+
+
+@contextmanager
+def projection_request_policy(observed_only: bool) -> Iterator[None]:
+    """Pin one worker request across provider retries without changing other games."""
+    token = _observed_only.set(observed_only)
+    try:
+        yield
+    finally:
+        _observed_only.reset(token)
 
 
 class WorldPatch(BaseModel):
@@ -206,6 +227,11 @@ def validate_projection_payload(
     value = _coerce_string_patch_records(value, protagonist)
     _validate_raw_option_patch_keys(value)
     payload = _parse_payload(value)
+    observed = observed_projection_only()
+    if observed and payload.option_patches:
+        raise WorldProjectionExtractionError(
+            "Observed projection cannot supply option outcomes", code="invalid_schema"
+        )
     expected_indexes = set(range(len(options)))
     extra_indexes = set(payload.option_patches) - expected_indexes
     if extra_indexes:
@@ -221,7 +247,7 @@ def validate_projection_payload(
         payload.no_change = False
         return payload
 
-    coverage = detect_world_change_signals(story, options, tracked_state)
+    coverage = detect_world_change_signals(story, [] if observed else options, tracked_state)
     if coverage.requires_nonempty_patch:
         raise WorldProjectionExtractionError(
             "Daily world projection was empty despite detected world-change evidence: "

@@ -623,6 +623,28 @@ class DailyWorldProjectionRepository:
         )
         return released
 
+    def record_application_policy(self, row: Any, observed_only: bool) -> None:
+        """Pin the effective policy in the materialized state's transaction."""
+        updated = (
+            self.db.query(DailyWorldProjection)
+            .filter(
+                DailyWorldProjection.projection_id == row.projection_id,
+                DailyWorldProjection.source_hash == row.source_hash,
+                DailyWorldProjection.status.in_(READY_STATUSES),
+            )
+            .update(
+                {
+                    DailyWorldProjection.coverage_json: {
+                        **row.coverage_json,
+                        "applied_observed_only": observed_only,
+                    },
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated != 1:
+            raise RuntimeError("world_projection_application_fenced")
+
     def mark_applied(
         self, projection_id: int, source_hash: str, applied_at: datetime
     ) -> bool:

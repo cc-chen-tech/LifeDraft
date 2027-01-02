@@ -23,6 +23,8 @@ class FeatureFlags(TypedDict, total=False):
     narrative_style_engine: bool
     creative_enhancement: bool
     epic_narrative: bool
+    daily_projection_observed_only: bool
+    daily_story_evidence: bool
     model_fallback: bool
     truncation_recovery: bool
     reactive_compression: bool
@@ -53,6 +55,8 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "narrative_style_engine": "ENABLE_NARRATIVE_STYLE_ENGINE",
     "creative_enhancement": "ENABLE_CREATIVE_ENHANCEMENT",
     "epic_narrative": "ENABLE_EPIC_NARRATIVE",
+    "daily_projection_observed_only": "ENABLE_DAILY_PROJECTION_OBSERVED_ONLY",
+    "daily_story_evidence": "ENABLE_DAILY_STORY_EVIDENCE",
     "model_fallback": "ENABLE_MODEL_FALLBACK",
     "truncation_recovery": "ENABLE_TRUNCATION_RECOVERY",
     "reactive_compression": "ENABLE_REACTIVE_COMPRESSION",
@@ -82,6 +86,8 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "narrative_style_engine": False,
     "creative_enhancement": False,
     "epic_narrative": False,
+    "daily_projection_observed_only": False,
+    "daily_story_evidence": False,
     "model_fallback": False,
     "truncation_recovery": True,  # ★ 软限制默认开启：截断后自动续写
     "reactive_compression": False,
