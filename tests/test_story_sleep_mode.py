@@ -25,7 +25,7 @@ GRANT = "STORY_SLEEP_MEMBER_PUBLIC_IDS"
 
 
 @pytest.fixture
-def reader(game, monkeypatch):
+def reader_session(game, monkeypatch):
     monkeypatch.setenv(GRANT, "OTHER001, READER01")
     with SessionLocal.begin() as db:
         owner = User(public_id="READER01", private_id=uuid4().hex)
@@ -34,15 +34,21 @@ def reader(game, monkeypatch):
         uid = int(owner.user_id)
         db.get(Game, game.game_id).user_id = uid
 
-    session_store.put(game.game_id, game, uid)
+    session = session_store.put(game.game_id, game, uid)
+    try:
+        yield session
+    finally:
+        session_store.remove(game.game_id, uid)
+
+
+@pytest.fixture
+def reader(reader_session):
     app = FastAPI()
     app.include_router(choices.router)
     app.include_router(voice_reading.router, prefix="/voice")
-    try:
-        with TestClient(app, headers={"Authorization": f"Bearer {create_token(uid)}"}) as client:
-            yield client
-    finally:
-        session_store.remove(game.game_id, uid)
+    headers = {"Authorization": f"Bearer {create_token(reader_session.user_id)}"}
+    with TestClient(app, headers=headers) as client:
+        yield client
 
 
 def _submit(reader, game, route, *, index=1, sleep=True, digest=True):
@@ -71,13 +77,14 @@ def test_settings_are_account_scoped_and_sleep_is_never_a_saved_preference(reade
     assert settings["enabled"] is True
 
 
-def test_recheck_access_before_persisting_an_already_authorized_choice(reader, game, monkeypatch):
+def test_recheck_access_before_persisting_an_already_authorized_choice(
+    reader, reader_session, game, monkeypatch,
+):
     assert reader.get("/voice/settings").json()["sleep_mode_available"] is True
-    session, = session_store.get_game_sessions(game.game_id)
     monkeypatch.delenv(GRANT)
     with pytest.raises(StaleGameState, match="sleep_mode_unavailable"):
         _settle_daily_choice(
-            game, game.game_id, session=session, event_id=game.current_event.event_id,
+            game, game.game_id, session=reader_session, event_id=game.current_event.event_id,
             revision=1, option_index=1, sleep_mode=True,
             source_digest=story_source_digest(game.current_event, game.player_state.save_branch),
         )
