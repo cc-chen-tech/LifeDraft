@@ -6,15 +6,17 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from config.feature_flags import set_feature
 from src.api.deps import create_token
 from src.api.routers import voice_reading
 from src.api.routers.gameplay import choices
 from src.api.routers.gameplay.sse_helpers import _settle_daily_choice
 from src.api.session_store import session_store
-from src.database.models import Game, SessionLocal, User
+from src.database.models import DailyWorldProjection, Game, SessionLocal, User
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState
 from src.game.story_edit import story_source_digest
+from src.game.world_projection_schema import compute_projection_source_hash
 from tests import test_daily_chapter_prefetch as chapters
 from tests.test_daily_chapter_prefetch import _saved
 
@@ -80,6 +82,8 @@ def test_settings_are_account_scoped_and_sleep_is_never_a_saved_preference(reade
 def test_recheck_access_before_persisting_an_already_authorized_choice(
     reader, reader_session, game, monkeypatch,
 ):
+    set_feature("daily_world_projection_v1", True)
+    chapters._ready(*chapters._claim(game))
     assert reader.get("/voice/settings").json()["sleep_mode_available"] is True
     monkeypatch.delenv(GRANT)
     with pytest.raises(StaleGameState, match="sleep_mode_unavailable"):
@@ -90,6 +94,8 @@ def test_recheck_access_before_persisting_an_already_authorized_choice(
         )
     assert _saved(game)["day_history"] == game.player_state.day_history == []
     assert game.current_event.event_id == "day-0-event"
+    with SessionLocal() as db:
+        assert db.query(DailyWorldProjection).count() == 0
 
 
 @pytest.mark.parametrize("route", ["choice", "choice-sync"])
@@ -119,6 +125,27 @@ def test_sleep_requires_the_exact_recommended_option_from_the_confirmed_source(r
 
 
 @pytest.mark.parametrize("route", ["choice", "choice-sync"])
+@pytest.mark.parametrize("sleep", [True, False], ids=["sleep", "manual"])
+def test_ready_recommendation_schedules_world_extraction_for_the_committed_next_day(reader, game, route, sleep):
+    set_feature("daily_world_projection_v1", True)
+    chapters._ready(*chapters._claim(game))
+    with SessionLocal() as db:
+        assert db.query(DailyWorldProjection).count() == 0
+
+    response = _submit(reader, game, route, sleep=sleep)
+    assert response.status_code == 200
+    saved = _saved(game)
+    assert saved["day_history"][0]["choice_result"]["prefetch_hit"]
+    accepted = saved["current_event_data"]
+    with SessionLocal() as db:
+        job = db.query(DailyWorldProjection).one()
+        assert job.game_id == game.game_id
+        assert (job.day_index, job.story_date) == (1, accepted["story_date"])
+        assert (job.event_id, job.revision) == (accepted["event_id"], accepted["revision"])
+        assert job.source_hash == compute_projection_source_hash(accepted["event_description"], accepted["options"])
+
+
+@pytest.mark.parametrize("route", ["choice", "choice-sync"])
 def test_sleep_commits_the_usual_daily_choice_once_even_if_delivery_repeats(reader, game, route):
     source = story_source_digest(game.current_event, game.player_state.save_branch)
     response = _submit(reader, game, route)
@@ -136,3 +163,34 @@ def test_sleep_commits_the_usual_daily_choice_once_even_if_delivery_repeats(read
     assert receipt["choice"] == "邀请邻居共建社区书店"
     assert receipt["recommendation_selected"] is True
     assert receipt["choice_source_digest"] == source
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_replay_never_retries_projection_but_a_cold_load_can_recover_it(reader, game, monkeypatch, enabled):
+    set_feature("daily_world_projection_v1", enabled)
+    chapters._ready(*chapters._claim(game))
+    digest = story_source_digest(game.current_event, game.player_state.save_branch)
+    attempts = []
+
+    def unavailable(game_id, event, state, *, replacement):
+        attempts.append(event.event_id)
+        raise RuntimeError("projection queue unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("src.services.daily_world_projection.enqueue_accepted_daily_world_projection", unavailable)
+        response = _submit(reader, game, "choice-sync")
+        assert response.json()["prefetch_hit"] is True
+        replay = reader.post(
+            f"/{game.game_id}/choice-sync",
+            headers={"X-Story-Source-Branch": "original", "X-Story-Source-SHA256": digest},
+            json={"event_id": "day-0-event", "revision": 1, "option_index": 1, "sleep_mode": True},
+        )
+        assert replay.json() == response.json()
+    assert attempts == (["day-1-event"] if enabled else [])
+    saved = _saved(game)
+    assert saved["current_event_data"]["event_id"] == "day-1-event"
+    assert len(saved["day_history"]) == 1
+    game._reconcile_daily_world_projections({"_game_id": game.game_id})
+    with SessionLocal() as db:
+        jobs = db.query(DailyWorldProjection).order_by(DailyWorldProjection.day_index)
+        assert [job.event_id for job in jobs] == (["day-0-event", "day-1-event"] if enabled else [])
