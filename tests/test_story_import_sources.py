@@ -171,6 +171,35 @@ def test_index_prefix_and_sequential_page_numbers_are_not_story_text():
 
 
 @pytest.mark.parametrize(
+    "ending",
+    ["纸条上只写了一个日期 7/13", "That day was 7/13", "序列号是 A-99", "倒数到\n1"],
+)
+def test_unfinished_pdf_does_not_lose_clues_that_look_like_page_furniture(ending):
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(["第一章\n渡口最后的灯已经灭了。\n" + ending])
+    assert one.text.endswith(ending.replace("\n", ""))
+
+
+def test_pdf_pagination_uses_repetition_not_an_isolated_date_at_the_cut():
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(
+        ["第一章\n我翻过那张票。\n旧渡口 1 / 2", "原定要走的那天是 2 / 2\n旧渡口 2 / 2"]
+    )
+    assert one.text == "我翻过那张票。\n\n原定要走的那天是 2 / 2"
+
+
+def test_standalone_page_fraction_must_match_the_document():
+    from src.services.story_import.source import pdf_chapters
+
+    (story,) = pdf_chapters(["第一章\n我停下。\n1 / 1"])
+    assert story.text == "我停下。"
+    (date,) = pdf_chapters(["第一章\n我停下。\n1 / 9"])
+    assert date.text.endswith("1 / 9")
+
+
+@pytest.mark.parametrize(
     "bad", [b"hello", b"%PDF-1.4 fake", b"%PDF-1.4" + b"x" * (10 * 1024 * 1024)]
 )
 def test_damaged_or_oversized_pdf_never_becomes_a_story(bad):

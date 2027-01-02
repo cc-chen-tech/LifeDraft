@@ -32,7 +32,7 @@ class Chapter:
 
 _NUMBER = r"[0-9零〇一二两三四五六七八九十百千]+"
 _HEADING = re.compile(
-    rf"^(?:第\s*({_NUMBER})\s*[章节回]|chapter\s+(\d+)\b|序[章言幕]?|楔子|引子|prologue\b)",
+    rf"^(?:第\s*({_NUMBER})\s*[章节回]|chapter\s+(\d+)\b|序[章言幕]|序(?=$|[\s:：·])|楔子|引子|prologue\b)",
     re.I,
 )
 
@@ -97,9 +97,37 @@ def _prose(lines: list[str]) -> str:
     return "\n\n".join(p for p in paragraphs if p)
 
 
-_PAGE = re.compile(
-    r"(?:第\s*\d+\s*页|[-—]\s*\d+\s*[-—]|(?:.*\s)?\d+\s*/\s*\d+|Page\s+\d+(?: of \d+)?)$", re.I
-)
+_PAGE = re.compile(r"第\s*\d+\s*页|[-—]\s*\d+\s*[-—]|Page\s+\d+(?: of \d+)?", re.I)
+_COUNTER = re.compile(r"(?:(.{1,90})\s+)?(\d{1,4})\s*/\s*(\d{1,4})")
+
+
+def _page_numbers(pages: list[list[str]]) -> set[tuple[int, int]]:
+    """Require layout evidence before treating a date or lone number as pagination."""
+    marks: set[tuple[int, int]] = set()
+    patterns: dict[tuple[int, str, str], list[int]] = {}
+    for i, rows in enumerate(pages, 1):
+        if not rows:
+            continue
+        for edge in (0, -1):
+            line = rows[edge]
+            if _PAGE.fullmatch(line):
+                marks.add((i, edge))
+            elif line == str(i) and len(rows) > 1:
+                patterns.setdefault((edge, "", ""), []).append(i)
+            elif match := _COUNTER.fullmatch(line):
+                prefix, number, total = match.groups()
+                if int(number) != i or i > int(total):
+                    continue
+                if (not prefix and int(total) == len(pages)) or (
+                    edge == 0 and len(rows) > 1 and _HEADING.match(rows[1])
+                ):
+                    marks.add((i, edge))
+                patterns.setdefault((edge, prefix or "", total), []).append(i)
+    for (edge, _, _), indices in patterns.items():
+        if len(indices) > 1:
+            marks.update((i, edge) for i in indices)
+    return marks
+
 
 # Browser PDFs can map ordinary Han characters to visually identical radicals.
 # Fold just those glyphs and Latin ligatures. Normalizing all prose would also
@@ -124,10 +152,13 @@ def _body_lines(pages: list[str], display_lines: Optional[list[list[int]]]) -> l
     """Discard only recognizable front/back matter, not a short last line."""
     lines: list[str] = []
     header = ""
-    for i, page in enumerate(pages, 1):
-        if not page.strip():
+    layout = [
+        [line.strip() for line in page.translate(_PDF_GLYPHS).strip().splitlines()] for page in pages
+    ]
+    marks = _page_numbers(layout)
+    for i, rows in enumerate(layout, 1):
+        if not rows:
             continue
-        rows = [line.strip() for line in page.translate(_PDF_GLYPHS).strip().splitlines()]
         # A short first line can just be wrapped prose. Join a separate
         # subtitle only with explicit typographic evidence on this page.
         if display_lines:
@@ -141,13 +172,13 @@ def _body_lines(pages: list[str], display_lines: Optional[list[list[int]]]) -> l
                     and not _HEADING.match(label)
                     and not _HEADING.match(following)
                     and not _PAGE.fullmatch(following)
-                    and following != str(i)
+                    and not (index == len(rows) - 2 and (i, -1) in marks)
                     and not re.search(r"[。！？；，：“”.,!?\d]", label)
                 ):
                     rows[index - 1] += " " + label
                     rows[index] = ""
         for pos in (0, -1):
-            if rows and (_PAGE.fullmatch(rows[pos]) or (len(rows) > 1 and rows[pos] == str(i))):
+            if rows and (i, pos) in marks:
                 rows.pop(pos)
         if not any(rows):
             continue
@@ -174,7 +205,7 @@ def _body_lines(pages: list[str], display_lines: Optional[list[list[int]]]) -> l
         if (
             lines
             and clean[0] in ("版权页", "版權頁", "Copyright")
-            and re.search(r"版权所有|版權所有|ISBN|All rights reserved", page, re.I)
+            and re.search(r"版权所有|版權所有|ISBN|All rights reserved", pages[i - 1], re.I)
         ):
             continue
         if header and rows[0] == header and len(rows) > 1:
