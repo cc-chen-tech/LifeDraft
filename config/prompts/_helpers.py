@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.ai.prompt_sanitizer import trait_fields
+from src.game.relationship_authority import normalize_relationships_settings
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 from src.game.story_origin import canonical_story_settings, dated_story_era
 
@@ -1604,7 +1605,7 @@ def _build_full_character_context(
 
     # Relationships
     if "relationships" in character_settings:
-        rel = character_settings["relationships"]
+        rel = normalize_relationships_settings(character_settings["relationships"])
         people_str = _format_people_names(available_people, language)
         if zh:
             char_parts.append(f"""社会关系：

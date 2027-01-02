@@ -34,9 +34,11 @@ from src.ai.budgets import (
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_chapter_length import daily_chapter_length
-from src.game.daily_timeline import normalize_daily_timeline
+from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.profile_name import looks_like_generated_session_name
-from src.game.relationship_authority import build_required_cast_constraints, companion_context
+from src.game.relationship_authority import (
+    build_required_cast_constraints, companion_context, extract_required_key_people,
+)
 from src.game.story_origin import dated_story_era
 
 _LEGACY_EVENT_PARAGRAPH_ZH = (
@@ -59,6 +61,27 @@ _LEGACY_CONTINUATION_PARAGRAPH_EN = "Keep each paragraph between 150-300 words. 
 
 _CHINESE_NAME_RE = re.compile(r"^[\u4e00-\u9fff]{2,4}$")
 _PROTAGONIST_MARKER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})[（(]\s*玩家角色\s*[）)]")
+
+
+def _prompt_relationships(
+    state: Dict[str, Any], settings: Optional[Dict[str, Any]], protagonist: str,
+) -> dict[str, Any]:
+    """Use the same roster for a preset writer and its option generator.
+
+    Recognized cards and historical option effects can both create scores.
+    A score alone cannot turn an alternate address or a place into another
+    named person. Keep the original records for settlement and open casts.
+    """
+    scores = companion_context(state, "relationships", protagonist)
+    if not is_daily_timeline(state) or not get_feature("daily_choice_payoff"):
+        return scores
+    if not extract_required_key_people(settings or {}):
+        return scores
+    allowed = {
+        person["name"].strip() for person in _collect_available_people(settings)
+        if isinstance(person.get("name"), str)
+    }
+    return {name: value for name, value in scores.items() if name in allowed}
 
 
 def _clean_protagonist_name(raw_name: Any) -> str:
@@ -638,8 +661,8 @@ def _get_english_prompt(
     energy = player_state.get("energy", 70)
     mood = player_state.get("mood", 60)
     knowledge = player_state.get("knowledge", 50)
-    relationships = companion_context(
-        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    relationships = _prompt_relationships(
+        player_state, character_settings, resolve_protagonist_name(player_state, character_settings, None)
     )
 
     rel_str = ", ".join(
@@ -850,8 +873,8 @@ def _get_chinese_prompt(
     rounds_per_week = player_state.get("rounds_per_week", 3)
     # ★ 计算总章节号（从1开始），强制LLM使用正确的章节号
     total_chapter = week * rounds_per_week + current_round + 1
-    relationships = companion_context(
-        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    relationships = _prompt_relationships(
+        player_state, character_settings, resolve_protagonist_name(player_state, character_settings, None)
     )
 
     rel_str = "，".join(
@@ -1555,8 +1578,8 @@ def get_options_only_prompt(
     Returns:
         Formatted prompt string
     """
-    relationships = companion_context(
-        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    relationships = _prompt_relationships(
+        player_state, character_settings, resolve_protagonist_name(player_state, character_settings, None)
     )
     collected = _collect_available_people(character_settings)
     available_people = [p.get("name", "") for p in collected if p.get("name")]
@@ -1804,7 +1827,7 @@ def get_story_only_prompt(
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
-    relationships = companion_context(player_state, "relationships", protagonist_name)
+    relationships = _prompt_relationships(player_state, character_settings, protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (
@@ -2229,7 +2252,7 @@ def get_round_event_prompt(
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
-    relationships = companion_context(player_state, "relationships", protagonist_name)
+    relationships = _prompt_relationships(player_state, character_settings, protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (
