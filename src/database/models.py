@@ -84,6 +84,35 @@ class User(Base):
     )
 
 
+class MembershipPass(Base):
+    """One verified payment or trial invitation. Codes and payment references stay off disk."""
+
+    __tablename__ = "membership_passes"
+    pass_id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
+    plan: Mapped[str] = mapped_column(String(12))
+    price_fen: Mapped[int]
+    chapters: Mapped[int]
+    days: Mapped[Optional[int]]
+    receipt_digest: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
+    code_digest: Mapped[str] = mapped_column(String(64), unique=True)
+    issued_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    redeemed_at: Mapped[Optional[datetime]]
+    expires_at: Mapped[Optional[datetime]]
+    revoked_at: Mapped[Optional[datetime]]
+
+
+class MembershipDebit(Base):
+    """A saved chapter stays spent across game deletion, pruning, and rewinds."""
+
+    __tablename__ = "membership_debits"
+    # Deliberately no FK to games. Deleting a story cannot refund its chapters.
+    game_id: Mapped[int] = mapped_column(primary_key=True)
+    chapter_key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    pass_id: Mapped[int] = mapped_column(ForeignKey("membership_passes.pass_id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+
+
 class Friendship(Base):
     """好友关系模型"""
 

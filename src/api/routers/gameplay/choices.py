@@ -26,6 +26,7 @@ from src.api.deps import (
 from src.api.routers.gameplay.events import _parse_last_event_id
 from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
 from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.chapter_access import quota_error, require_choice_credit
 from src.api.services.generation_snapshot import STALE
 from src.api.services.session_service import StoryDeliveryUnavailable, story_delivery
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
@@ -35,6 +36,7 @@ from src.database.models import SessionLocal
 from src.game.daily_timeline import is_daily_timeline
 from src.observability.story_delivery import SubscriberWait
 from src.services.story_sleep import sleep_mode_available
+from src.services.membership import QuotaExhausted
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -189,6 +191,7 @@ async def make_choice(
     if req.sleep_mode:
         await asyncio.to_thread(_require_sleep_choice, user_id, req, daily_mode, source_digest)
     last_event_id = _parse_last_event_id(request)
+    await require_choice_credit(user_id, game_loop, req.event_id, last_event_id)
     weekly = None if daily_mode else _weekly_request(
         game_loop, game_id, user_id, req, last_event_id, bound_owner=session, source_digest=source_digest,
     )
@@ -241,6 +244,7 @@ async def make_custom_choice(
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     last_event_id = _parse_last_event_id(request)
+    await require_choice_credit(user_id, game_loop, req.event_id, last_event_id)
     weekly = _weekly_request(
         game_loop, game_id, user_id, req, last_event_id, bound_owner=session, source_digest=source_digest,
     )
@@ -308,6 +312,7 @@ async def make_choice_sync(
     daily_mode = is_daily_timeline(game_loop.player_state)
     if req.sleep_mode:
         await asyncio.to_thread(_require_sleep_choice, user_id, req, daily_mode, source_digest)
+    await require_choice_credit(user_id, game_loop, req.event_id)
     weekly = None if daily_mode else _weekly_request(
         game_loop, game_id, user_id, req, bound_owner=session, source_digest=source_digest, sync=True,
     )
@@ -331,6 +336,8 @@ async def make_choice_sync(
     try:
         async with story_delivery(session, game_loop, source_branch):
             return await asyncio.to_thread(run)
+    except QuotaExhausted as exc:
+        raise quota_error() from exc
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
@@ -353,6 +360,7 @@ async def make_custom_choice_sync(
 
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
+    await require_choice_credit(user_id, game_loop, req.event_id)
     weekly = _weekly_request(
         game_loop, game_id, user_id, req, bound_owner=session, source_digest=source_digest, sync=True,
     )

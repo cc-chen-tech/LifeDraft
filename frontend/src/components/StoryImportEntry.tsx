@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { FeedbackNotice, FormField, Surface } from "@/components/story101";
 import { api, type ImportStatus } from "@/lib/api";
+import { MEMBERSHIP_CHANGED, openMembership } from "@/lib/membership";
 
 const progress: Record<string, string> = {
   reading: "正在读取原文",
@@ -29,6 +30,7 @@ interface Props {
 
 export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin, onPlay }: Props) {
   const [member, setMember] = useState<boolean | null>(null);
+  const [remaining, setRemaining] = useState<number | null>(null);
   const [job, setJob] = useState<ImportStatus | null>(null);
   const [mode, setMode] = useState<"url" | "pdf">("url");
   const [link, setLink] = useState("");
@@ -43,13 +45,15 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
   const phase = job && progress[job.status];
   const busy = Boolean(phase) || sending || opening;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (balanceOnly = false) => {
     const current = ++request.current;
     try {
       const access = await api.storyImports.access();
       if (current !== request.current) return;
       setMember(access.available);
+      setRemaining(access.remaining ?? null);
       if (!access.available) { setJob(null); return; }
+      if (balanceOnly) return;
       // A visit to the homepage must never reopen an already delivered save.
       const latest = access.job;
       if (latest?.status === "completed" && latest.job_id !== key.current) return;
@@ -62,9 +66,15 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
   }, []);
 
   useEffect(() => {
-    if (verified && userId != null) void refresh();
+    if (!verified || userId == null) return;
+    void refresh();
+    const changed = () => { void refresh(); };
+    window.addEventListener(MEMBERSHIP_CHANGED, changed);
     const revision = request;
-    return () => { revision.current++; };
+    return () => {
+      revision.current++;
+      window.removeEventListener(MEMBERSHIP_CHANGED, changed);
+    };
   }, [verified, userId, refresh]);
 
   const handleError = useCallback((err: unknown) => {
@@ -73,6 +83,12 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
       setMember(null);
       setJob(null);
       setError("当前登录已失效，请刷新后重新登录。");
+      return;
+    }
+    if (status === 402) {
+      // The shared API client has already opened the membership center.
+      setRemaining(0);
+      onOpenChange(false);
       return;
     }
     if (status === 403) {
@@ -88,7 +104,7 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
     }
     if (status === 409) { void refresh(); return; }
     setError(err instanceof Error && status && status < 500 ? err.message : "连接暂时中断，请重新查看进度。");
-  }, [refresh]);
+  }, [refresh, onOpenChange]);
 
   useEffect(() => {
     if (!job || !phase || sending) return;
@@ -102,6 +118,8 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
         if (update.status === "cancelled") key.current = "";
         setError("");
         if (update.status === "completed") setReady(true);
+        // A balance lookup must never replace a delivered receipt from the poll.
+        if (update.status === "failed") void refresh(true);
       } catch (err) {
         if (stopped) return;
         handleError(err);
@@ -110,7 +128,7 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
     };
     timer = setTimeout(poll, open ? 1200 : 6000);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [job, phase, open, sending, handleError]);
+  }, [job, phase, open, sending, handleError, refresh]);
 
   const play = useCallback(async (id: number) => {
     setOpening(true);
@@ -164,7 +182,12 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
     setReady(false);
     setError("");
     key.current = "";
+    void refresh(true);
   }
+
+  const creditNotice = remaining !== null && remaining > 0 ? (
+    <p className="text-sm text-muted-foreground">还剩 {remaining} 章。续写成功扣 1 章，导入的原文不扣章。</p>
+  ) : null;
 
   return (
     <>
@@ -204,9 +227,9 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
               <SheetDescription>AI 会先整理前文和设定，再从原文结尾续写。</SheetDescription>
             </SheetHeader>
             {member === null ? (
-              error ? <Button variant="narrative" size="touch" onClick={refresh}>重新检查</Button> : <p role="status">正在确认会员权限…</p>
+              error ? <Button variant="narrative" size="touch" onClick={() => void refresh()}>重新检查</Button> : <p role="status">正在确认会员权限…</p>
             ) : !member ? (
-              <p className="text-sm leading-6">当前账号暂未开通这项会员功能。你仍可以开始新游戏，或继续已有的故事。</p>
+              <p className="text-sm leading-6">当前账号暂未开通故事导入。这项功能单独邀请，购买会员不会自动开通。你仍可以开始新游戏，或继续已有的故事。</p>
             ) : phase || sending ? (
               <div className="grid gap-4">
                 <p role="status" className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />{phase || "正在提交原稿"}</p>
@@ -218,9 +241,18 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
                 <Button size="touch" disabled={opening} onClick={() => play(job.game_id!)}>{opening ? "正在打开" : "打开故事"}</Button>
                 <Button size="touch" variant="quiet" disabled={opening} onClick={resetForm}>导入其他故事</Button>
               </div>
+            ) : remaining === 0 ? (
+              <div className="grid gap-3">
+                <p className="text-sm leading-6">本期章节已用完。兑换后可继续导入，已保存的故事仍可阅读和重听。</p>
+                <Button size="touch" onClick={() => { onOpenChange(false); openMembership(); }}>前往会员中心</Button>
+                {job?.status === "failed" && (
+                  <Button size="touch" variant="quiet" onClick={() => send("cancel")}>放弃这次导入</Button>
+                )}
+              </div>
             ) : job?.status === "failed" ? (
               <div className="grid gap-3">
                 <FeedbackNotice tone="danger">{job.message}</FeedbackNotice>
+                {job.retryable && creditNotice}
                 {job.retryable && <Button size="touch" onClick={() => send("retry")}>重试</Button>}
                 <Button size="touch" variant="narrative" onClick={() => send("cancel")}>重新选择原稿</Button>
               </div>
@@ -260,6 +292,7 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
                 <p className="text-xs leading-relaxed text-muted-foreground">
                   请只提交你有权使用的内容。前文会保存到你的私人存档，可随存档删除。最多 120 章、30 万字。
                 </p>
+                {creditNotice}
                 <Button size="touch" type="submit" disabled={busy || (mode === "url" ? !link.trim() : !pdf)}>开始续写</Button>
               </form>
             )}

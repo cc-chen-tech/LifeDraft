@@ -59,7 +59,11 @@ def test_eligibility_does_not_inherit_another_capability(api):
     from src.services.story_import import jobs
 
     assert api.get(PATH).status_code == 401
-    assert api.get(PATH, headers=auth(2)).json() == {"available": False, "job": None}
+    assert api.get(PATH, headers=auth(2)).json() == {
+        "available": False,
+        "job": None,
+        "remaining": None,
+    }
     assert api.post(PATH, content=b"invalid", headers=auth(2)).status_code == 403
     assert submit(api, uid=2).status_code == 403
     assert api.get(PATH, headers=auth(1)).json()["available"] is True
@@ -259,3 +263,112 @@ def test_retry_from_verified_checkpoint_and_cleanup(api):
     with SessionLocal() as db:
         assert db.get(StoryImportJob, another) is None
         assert db.query(Game).count() == 1
+
+
+def _enroll(uid=1, paid=False):
+    from src.services import membership
+
+    with SessionLocal.begin() as db:
+        public_id = db.get(User, uid).public_id
+        code = membership.issue(
+            db,
+            public_id,
+            "starter" if paid else "trial",
+            990 if paid else 0,
+            uuid4().hex if paid else None,
+        )
+        return membership.redeem(db, uid, code)
+
+
+def test_paid_card_does_not_grant_separately_invited_import(api):
+    from src.services.story_import import jobs
+
+    assert _enroll(2, paid=True).premium
+    assert api.get(PATH, headers=auth(2)).json()["available"] is False
+    assert submit(api, uid=2).status_code == 403
+    assert not jobs.schedule.called
+
+
+def test_only_new_written_chapter_is_charged_once_even_after_history_or_replay(api):
+    from src.database.models import MembershipDebit
+    from src.services import membership
+    from src.services.story_import import jobs
+
+    assert _enroll().remaining == 3
+    key = uuid4().hex
+    assert submit(api, key).status_code == 202
+    assert api.get(PATH, headers=auth(1)).json()["remaining"] == 3
+    jobs.run(key)
+    jobs.run(key)
+    delivered = api.get(f"{PATH}/{key}", headers=auth(1)).json()
+    assert delivered["status"] == "completed"
+    gid = delivered["game_id"]
+    assert len(api.get(f"/api/games/{gid}/prior-chapters", headers=auth(1)).json()) == 2
+    assert submit(api, key).json() == delivered
+    assert api.get(PATH, headers=auth(1)).json()["remaining"] == 2
+    with SessionLocal() as db:
+        debit = db.query(MembershipDebit).one()
+        assert debit.game_id == gid
+        assert membership.status(db, 1).remaining == 2
+    assert api.delete(f"/api/games/{gid}", headers=auth(1)).status_code == 200
+    assert api.get(PATH, headers=auth(1)).json()["remaining"] == 2
+
+
+def test_pass_expires_while_writing_no_debit_or_game_and_retry_after_redemption(api):
+    from src.database.models import MembershipDebit, MembershipPass
+    from src.services import membership
+    from src.services.story_import import jobs
+
+    _enroll()
+    key = submit(api).json()["job_id"]
+
+    def finish(**kwargs):
+        result = fake_provider(**kwargs)
+        if "text" in result:
+            with SessionLocal.begin() as db:
+                membership.revoke(db, "MEMBER01", db.query(MembershipPass).one().pass_id)
+        return result
+
+    api.provider.call_json.side_effect = finish
+    jobs.run(key)
+    latest = api.get(PATH, headers=auth(1)).json()
+    assert latest["remaining"] == 0
+    assert latest["job"]["status"] == "failed" and latest["job"]["retryable"]
+    assert "会员中心" in latest["job"]["message"]
+    with SessionLocal() as db:
+        assert db.query(Game).count() == db.query(MembershipDebit).count() == 0
+    retry = f"{PATH}/{key}/retry"
+    assert api.post(retry, headers=auth(1)).status_code == 402
+    assert submit(api).status_code == 402
+    assert jobs.schedule.call_count == 1
+    assert _enroll(paid=True).remaining == 10
+    api.provider.call_json.side_effect = fake_provider
+    assert api.post(retry, headers=auth(1)).status_code == 202
+    jobs.run(key)
+    assert jobs.read_web.call_count == 1
+    assert api.provider.call_json.call_count == 3
+    assert api.get(PATH, headers=auth(1)).json()["remaining"] == 9
+
+
+def test_debit_rolls_back_on_import_storage_failure(api, monkeypatch):
+    from src.database.models import MembershipDebit, StoryArchive
+    from src.services.story_import import jobs
+
+    _enroll(paid=True)
+    key = submit(api).json()["job_id"]
+    save = jobs._save
+    recorded = []
+
+    def fail_after_save(db, *args):
+        save(db, *args)
+        db.flush()
+        recorded.append(db.query(MembershipDebit).count())
+        raise RuntimeError("rolled back")
+
+    monkeypatch.setattr(jobs, "_save", fail_after_save)
+    jobs.run(key)
+    assert recorded == [1]
+    with SessionLocal() as db:
+        assert db.query(Game).count() == db.query(MembershipDebit).count() == 0
+        assert db.query(StoryArchive).count() == 0
+    assert api.get(PATH, headers=auth(1)).json()["remaining"] == 10

@@ -33,6 +33,7 @@ from src.api.schemas import (CreateSavePointRequest, GameListItem,
                              ReplaceStoryOriginResponse)
 from src.api.services.daily_worker_save import _mark_orphaned_generation_interrupted  # noqa: F401
 from src.api.services.daily_worker_save import bind_daily_worker
+from src.api.services.chapter_access import require_credit
 from src.api.services.generation_snapshot import STALE, story_commit_owner
 from src.api.services.save_point_preview import (
     confirm_preview, open_preview, resume_committed_session, save_current_snapshot,
@@ -164,6 +165,7 @@ async def create_game(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Create a new game from character settings."""
+    await require_credit(user_id)
     db = get_db()
     try:
         # 将 constraint_level 注入 character_settings

@@ -87,6 +87,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/membership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Membership */
+        get: operations["membership_api_membership_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/membership/redeem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Activate */
+        post: operations["activate_api_membership_redeem_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/games": {
         parameters: {
             query?: never;
@@ -2824,6 +2858,8 @@ export interface components {
             /** Available */
             available: boolean;
             job: components["schemas"]["ImportStatus"] | null;
+            /** Remaining */
+            remaining?: number | null;
         };
         /** ImportStatus */
         ImportStatus: {
@@ -2997,6 +3033,50 @@ export interface components {
             /** Revision */
             revision?: number | null;
         };
+        /** MembershipStatus */
+        MembershipStatus: {
+            /** Public Id */
+            public_id: string;
+            /** Enrolled */
+            enrolled: boolean;
+            /** Premium */
+            premium: boolean;
+            /** Active Plan */
+            active_plan: string | null;
+            /** Pending Plan */
+            pending_plan: string | null;
+            /** Starter Available */
+            starter_available: boolean;
+            /** Remaining */
+            remaining: number | null;
+            /** Paid Remaining */
+            paid_remaining: number;
+            /** Expires At */
+            expires_at: string | null;
+            /**
+             * Plans
+             * @default [
+             *       {
+             *         "plan": "trial",
+             *         "price_fen": 0,
+             *         "chapters": 3
+             *       },
+             *       {
+             *         "plan": "starter",
+             *         "price_fen": 990,
+             *         "chapters": 10,
+             *         "days": 30
+             *       },
+             *       {
+             *         "plan": "monthly",
+             *         "price_fen": 2990,
+             *         "chapters": 30,
+             *         "days": 30
+             *       }
+             *     ]
+             */
+            plans: components["schemas"]["Plan"][];
+        };
         /** MessageResponse */
         MessageResponse: {
             /** Message */
@@ -3074,6 +3154,20 @@ export interface components {
             public_id?: string | null;
             /** Updated At */
             updated_at?: string | null;
+        };
+        /** Plan */
+        Plan: {
+            /**
+             * Plan
+             * @enum {string}
+             */
+            plan: "trial" | "starter" | "monthly";
+            /** Price Fen */
+            price_fen: number;
+            /** Chapters */
+            chapters: number;
+            /** Days */
+            days: number | null;
         };
         /** PortraitCandidateBatchResponse */
         PortraitCandidateBatchResponse: {
@@ -3302,6 +3396,57 @@ export interface components {
              * @description 出现的上下文片段
              */
             appear_contexts?: string[];
+        };
+        /** RedeemRequest */
+        RedeemRequest: {
+            /** Code */
+            code: string;
+        };
+        /** RedemptionResult */
+        RedemptionResult: {
+            /** Public Id */
+            public_id: string;
+            /** Enrolled */
+            enrolled: boolean;
+            /** Premium */
+            premium: boolean;
+            /** Active Plan */
+            active_plan: string | null;
+            /** Pending Plan */
+            pending_plan: string | null;
+            /** Starter Available */
+            starter_available: boolean;
+            /** Remaining */
+            remaining: number | null;
+            /** Paid Remaining */
+            paid_remaining: number;
+            /** Expires At */
+            expires_at: string | null;
+            /**
+             * Plans
+             * @default [
+             *       {
+             *         "plan": "trial",
+             *         "price_fen": 0,
+             *         "chapters": 3
+             *       },
+             *       {
+             *         "plan": "starter",
+             *         "price_fen": 990,
+             *         "chapters": 10,
+             *         "days": 30
+             *       },
+             *       {
+             *         "plan": "monthly",
+             *         "price_fen": 2990,
+             *         "chapters": 30,
+             *         "days": 30
+             *       }
+             *     ]
+             */
+            plans: components["schemas"]["Plan"][];
+            /** Already Redeemed */
+            already_redeemed: boolean;
         };
         /**
          * RegenerateCharacterImageRequest
@@ -4311,6 +4456,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+        };
+    };
+    membership_api_membership_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MembershipStatus"];
+                };
+            };
+        };
+    };
+    activate_api_membership_redeem_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedeemRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RedemptionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

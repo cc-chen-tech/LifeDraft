@@ -12,7 +12,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.api.deps import get_current_user, get_session
+from src.api.services.chapter_access import quota_error
 from src.database.models import StoryImportJob as Job
+from src.services import membership
 from src.services.story_import import jobs
 from src.services.story_import.source import MAX_BYTES, ImportProblem
 from src.services.story_import.web import validate_url
@@ -33,6 +35,7 @@ class ImportStatus(BaseModel):
 class ImportAccess(BaseModel):
     available: bool
     job: Optional[ImportStatus]
+    remaining: Optional[int] = None
 
 
 def _member(user_id: int = Depends(get_current_user), db: Session = Depends(get_session)) -> int:
@@ -68,7 +71,11 @@ def access(
         .order_by(Job.created_at.desc())
         .first()
     )
-    return ImportAccess(available=True, job=ImportStatus.model_validate(job) if job else None)
+    return ImportAccess(
+        available=True,
+        job=ImportStatus.model_validate(job) if job else None,
+        remaining=membership.status(db, user_id).remaining,
+    )
 
 
 async def _input(request: Request) -> tuple[bool, bytes]:
@@ -124,6 +131,9 @@ async def start(
         if existing.user_id != user_id or existing.request_digest != digest:
             raise HTTPException(409, "请重新提交。")
         return ImportStatus.model_validate(existing)
+    # Reading an existing receipt is free even if it used the last chapter.
+    if not membership.can_generate(db, user_id):
+        raise quota_error()
     job = Job(
         job_id=key,
         user_id=user_id,
@@ -151,6 +161,8 @@ def retry(
     job = _owned(db, user_id, job_id, lock=True)
     if job.status != "failed" or not job.retryable or not job.checkpoint:
         raise HTTPException(409, "当前任务无法重试。")
+    if not membership.can_generate(db, user_id):
+        raise quota_error()
     job.status = "writing" if "settings" in job.checkpoint else "analyzing"
     job.active_user = user_id
     job.message, job.retryable = "", False

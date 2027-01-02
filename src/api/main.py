@@ -28,6 +28,7 @@ from src.api.routers import (
     gameplay,
     games,
     images,
+    membership,
     plaza,
     presets,
     story,
@@ -346,6 +347,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 # ---- Register routers ----
 app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
+app.include_router(membership.router, prefix="/api/membership", tags=["Membership"])
 app.include_router(games.router, prefix="/api/games", tags=["Games"])
 app.include_router(story_imports.router, prefix="/api/story-imports", tags=["StoryImports"])
 app.include_router(plaza.router, prefix="/api/plaza", tags=["Plaza"])

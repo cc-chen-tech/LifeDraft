@@ -25,6 +25,7 @@ import { useGameStore } from "@/stores/useGameStore";
 import { StoryImportEntry } from "@/components/StoryImportEntry";
 import type { GameListItem } from "@/lib/types";
 import { useHydration } from "@/hooks/useHydration";
+import { openMembership } from "@/lib/membership";
 import {
   isWithinInputLimit,
   unicodeCharacterLength,
@@ -78,6 +79,22 @@ export default function WelcomePage() {
   const [error, setError] = useState("");
   const [showPrivateId, setShowPrivateId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [membershipIntent, setMembershipIntent] = useState(false);
+  const followedInvite = useRef(false);
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!followedInvite.current) {
+      followedInvite.current = true;
+      if (new URLSearchParams(window.location.search).get("membership") === "1") {
+        setMembershipIntent(true);
+        if (!userId) setAuthMode("login");
+      }
+    }
+    if (membershipIntent && userId && !authMode && !showPrivateId) {
+      setMembershipIntent(false);
+      openMembership();
+    }
+  }, [authChecked, userId, authMode, showPrivateId, membershipIntent]);
   const displayNameWithinLimit = isWithinInputLimit(displayName, INPUT_LIMITS.name);
   const displayNameRemaining = INPUT_LIMITS.name - unicodeCharacterLength(displayName);
 
@@ -284,6 +301,9 @@ export default function WelcomePage() {
           {isAuthenticated ? (
             <div className="flex flex-wrap items-center justify-center gap-1 text-sm text-[var(--text-secondary)]">
               <span className="px-2">欢迎回来，{user?.display_name || "旅行者"}</span>
+              <Button variant="quiet" size="touch" className="text-[var(--warning-foreground)]" onClick={openMembership}>
+                会员中心
+              </Button>
               <Button variant="quiet" size="touch" onClick={logout}>
                 登出
               </Button>
@@ -311,6 +331,7 @@ export default function WelcomePage() {
             loginToImport.current = false;
             setAuthMode(null);
             setError("");
+            setMembershipIntent(false);
           }
         }}
       >
@@ -338,12 +359,14 @@ export default function WelcomePage() {
 
             <SheetHeader className="p-0 pr-12 text-left">
               <SheetTitle className="text-[var(--text-primary)]">
-                {authMode === "register" ? "创建账户" : "登录"}
+                {authMode === "register" ? "创建账户" : membershipIntent ? "会员邀请" : "登录"}
               </SheetTitle>
               <SheetDescription className="text-[var(--text-secondary)]">
                 {authMode === "register"
                   ? "输入一个显示名称开始你的人生旅程"
-                  : "使用你的私有密钥登录"}
+                  : membershipIntent
+                    ? "已有账户请用私有密钥登录，第一次来请先注册。兑换码在登录后填写。"
+                    : "使用你的私有密钥登录"}
               </SheetDescription>
             </SheetHeader>
 

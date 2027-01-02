@@ -19,6 +19,8 @@ from src.api.routers.gameplay.sse_helpers import (
     wait_for_event_generation,
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.chapter_access import quota_error, require_generation_credit
+from src.services.membership import QuotaExhausted
 from src.api.services.generation_snapshot import STALE, GenerationSnapshot, require_current_event
 from src.game.weekly_choices import weekly_slot_blocked
 from src.observability.story_delivery import SubscriberWait, operation_source
@@ -200,6 +202,7 @@ async def generate_event(
                     event, game_loop=game_loop, game_id=game_id, session=session, wait=wait
                 )
         else:
+            await require_generation_credit(user_id, game_loop)
             stream = stream_round_event(
                 game_loop,
                 game_id,
@@ -260,6 +263,7 @@ async def generate_event_sync(
         wait.finish("existing")
         return event.model_dump()
 
+    await require_generation_credit(user_id, game_loop)
     try:
         prefetched_event = await wait_for_demanded_daily_prefetch(game_loop, game_id)
     except asyncio.TimeoutError as exc:
@@ -293,6 +297,8 @@ async def generate_event_sync(
         source = "replayed"
     if snapshot.status == "failed":
         wait.finish(source, "failed")
+        if (snapshot.failure or {}).get("code") == QuotaExhausted.code:
+            raise quota_error()
         stale = (snapshot.failure or {}).get("code") == "STALE_EVENT_REVISION"
         raise HTTPException(
             status_code=409 if stale else 503,

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { SleepDays, SleepMode } from "@/hooks/game/useSleepMode";
 import { BinarySettingRow } from "./BinarySettingRow";
+import { openMembership } from "@/lib/membership";
 
 const lengths: SleepDays[] = [3, 5, 10];
 
@@ -31,6 +32,11 @@ export function SleepModeSetting({ available, loaded, days, onChange }:
           onChange(event.currentTarget.checked ? 10 : null);
         }}
       />
+      {loaded && !available && (
+        <button type="button" className="min-h-11 text-sm text-[var(--warning-foreground)]" onClick={openMembership}>
+          查看会员权益与兑换
+        </button>
+      )}
       {days !== null && (
         <label className="flex min-h-12 items-center justify-between text-sm">
           <span>连听天数<span className="text-xs text-[var(--text-secondary)]">（含今天）</span></span>

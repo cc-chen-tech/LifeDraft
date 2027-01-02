@@ -18,6 +18,7 @@ from src.database.models import Game, GameState, SessionLocal, StoryArchive
 from src.database.models import StoryImportJob as Job
 from src.database.models import User
 from src.game.state import PlayerState
+from src.services import membership
 from src.services.collection_image_jobs import ImageCommand, submit_image
 
 from .narrative import analyze, write_opening
@@ -70,6 +71,8 @@ def _guard(db: Session, job_id: str, token: str, *, verify: bool = True) -> Job:
         raise Stopped
     if verify and not available(db, job.user_id):
         raise Revoked
+    if verify and not membership.can_generate(db, job.user_id):
+        raise membership.QuotaExhausted()
     return job
 
 
@@ -95,6 +98,9 @@ def _save(db: Session, job: Job, draft: dict[str, Any], saved: dict[str, Any]) -
     db.add(game)
     db.flush()
     game_id = int(game.game_id)
+    # Only the first playable continuation is new. The imported chapters are
+    # private history. Debit and save commit together, including after retries.
+    membership.publish_chapter(db, game_id, saved["current_event_data"]["event_id"])
     db.add(GameState(game_id=game_id, week=saved["week"], age=saved["age"], state_json=saved))
     names = [saved["player_name"], *(p["name"] for p in draft["profile"]["people"])]
     artwork = [
@@ -184,7 +190,9 @@ def run(job_id: str) -> None:
                     return
                 job.status = "failed"
                 job.message = (
-                    str(exc) if isinstance(exc, ImportProblem) else "暂时没能完成导入，请稍后重试。"
+                    str(exc)
+                    if isinstance(exc, (ImportProblem, membership.QuotaExhausted))
+                    else "暂时没能完成导入，请稍后重试。"
                 )
                 job.retryable = job.checkpoint is not None
                 job.lease = None

@@ -31,6 +31,7 @@ import { resolveApiBase } from './apiBase';
 import { type ChoiceSource, choiceSourceDigest, storyBranchHeaders, storySourceDigest } from './storySource';
 import { createSSEOperationId } from './sse';
 import { reportDiagnostic } from './remote-log';
+import { openMembership, QUOTA_EXHAUSTED } from './membership';
 
 const API_BASE = resolveApiBase();
 export const LIFE_SUMMARY_REQUEST_TIMEOUT_MS = 30_000;
@@ -183,8 +184,9 @@ async function fetchWithRetry(
   const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
   // Both DELETE and paid collection operations can finish after the client disconnects.
   // Reconcile by reading the receipt or list, never by replaying a write.
-  const singleAttempt = creatingSave || ((url.startsWith('/collection/') || url.startsWith('/story-imports')) &&
-    !!fetchOptions.method && fetchOptions.method !== 'GET');
+  const singleAttempt = creatingSave || url === '/membership/redeem' ||
+    ((url.startsWith('/collection/') || url.startsWith('/story-imports')) &&
+     !!fetchOptions.method && fetchOptions.method !== 'GET');
   let lastError: Error | null = null;
   
   for (let i = 0; i < retries; i++) {
@@ -334,6 +336,13 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
+      if (response.status === 402 && errorCode === QUOTA_EXHAUSTED) {
+        openMembership();
+        throw Object.assign(new Error(errorMessage), { status: 402, code: errorCode });
+      }
+      if (url === '/membership/redeem' && response.status === 400) {
+        throw Object.assign(new Error(errorMessage), { status: 400 });
+      }
       reportDiagnostic(errorCode ?? 'api_http_failed', { phase: 'http', httpStatus: response.status,
         requestId: response.headers?.get('X-Request-ID') ?? undefined,
         operationId: response.headers?.get('X-Operation-ID') ?? undefined });
@@ -528,6 +537,15 @@ export const api = {
       fetchJson<OwnedPublicStory>(`/plaza/mine/${gameId}`, {
         method: 'PUT',
         body: JSON.stringify({ enabled }),
+      }),
+  },
+  // Invitation-only membership
+  membership: {
+    status: (signal?: AbortSignal) =>
+      fetchJson<components['schemas']['MembershipStatus']>('/membership', { cache: 'no-store', signal, timeout: 10000 }),
+    redeem: (code: string) =>
+      fetchJson<components['schemas']['RedemptionResult']>('/membership/redeem', {
+        method: 'POST', body: JSON.stringify({ code }), timeout: 12000,
       }),
   },
   // Auth

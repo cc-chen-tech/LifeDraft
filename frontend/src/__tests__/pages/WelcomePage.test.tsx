@@ -11,6 +11,7 @@ import { useGameStore } from '@/stores/useGameStore';
 import { spyOnStoreMethods } from '@/__tests__/helpers/store-spy';
 import * as utils from '@/lib/utils';
 import { api } from '@/lib/api';
+import { MEMBERSHIP_CHANGED, OPEN_MEMBERSHIP } from '@/lib/membership';
 
 // Mock useRouter
 const mockPush = jest.fn();
@@ -77,10 +78,10 @@ describe('WelcomePage', () => {
   describe('会员导入故事', () => {
     const job = { job_id: "a".repeat(32), status: "reading", game_id: null, message: "", retryable: false };
     const entry = () => screen.getByRole("button", { name: "导入故事 会员功能" });
-    function member(available = true) {
+    function member(available = true, remaining: number | null = null) {
       useUserStore.setState({ isAuthenticated: true, user: { user_id: 6, display_name: "禾", public_id: "READER01" } });
       userSpy.spies.fetchMe.mockResolvedValue(undefined);
-      jest.spyOn(api.storyImports, "access").mockResolvedValue({ available, job: null });
+      jest.spyOn(api.storyImports, "access").mockResolvedValue({ available, job: null, remaining });
     }
 
     it("keeps the ordinary entry, prompts login for guests and never asks for a source", async () => {
@@ -97,8 +98,25 @@ describe('WelcomePage', () => {
       render(<WelcomePage />);
       await userEvent.click(entry());
       expect(await screen.findByText(/暂未开通/)).toBeInTheDocument();
+      expect(screen.getByText(/购买会员不会自动开通/)).toBeInTheDocument();
       expect(screen.queryByLabelText("章节链接")).toBeNull();
       expect(document.querySelector('input[type=file]')).toBeNull();
+    });
+
+    it("explains the one new chapter debit and refreshes the balance after redemption", async () => {
+      member(true, 0);
+      const open = jest.fn();
+      window.addEventListener(OPEN_MEMBERSHIP, open, { once: true });
+      render(<WelcomePage />);
+      await userEvent.click(entry());
+      expect(screen.queryByLabelText("章节链接")).toBeNull();
+      await userEvent.click(await screen.findByRole("button", { name: "前往会员中心" }));
+      expect(open).toHaveBeenCalledTimes(1);
+      jest.mocked(api.storyImports.access).mockResolvedValue({ available: true, job: null, remaining: 10 });
+      fireEvent(window, new Event(MEMBERSHIP_CHANGED));
+      await userEvent.click(entry());
+      expect(await screen.findByLabelText("章节链接")).toBeInTheDocument();
+      expect(screen.getByText(/还剩 10 章.*续写成功扣 1 章.*原文不扣/)).toBeInTheDocument();
     });
 
     it("delivers a link without resetting a draft or routing through character creation", async () => {
@@ -109,6 +127,7 @@ describe('WelcomePage', () => {
       const user = userEvent.setup();
       await user.click(entry());
       await user.type(await screen.findByLabelText("章节链接"), "https://books.example/12");
+      expect(screen.queryByText(/续写成功扣/)).toBeNull();
       await user.click(screen.getByRole("button", { name: "开始续写" }));
       expect(start).toHaveBeenCalledWith("https://books.example/12", expect.stringMatching(/^[a-f0-9]{32}$/));
       await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/play"), {timeout: 3500});
@@ -184,6 +203,22 @@ describe('WelcomePage', () => {
       expect(screen.getByRole('button', { name: '登录' })).toHaveAttribute('data-size', 'touch');
       expect(screen.getByRole('button', { name: '注册' })).toHaveAttribute('data-size', 'touch');
     });
+  });
+
+  it('distinguishes a membership invitation from a login key before signing in', async () => {
+    userSpy.spies.fetchMe.mockResolvedValue(undefined);
+    window.history.replaceState(null, '', '/?membership=1');
+    try {
+      render(<WelcomePage />);
+      const sheet = await screen.findByRole('dialog', { name: '会员邀请' });
+      expect(sheet).toHaveTextContent('兑换码在登录后填写');
+      expect(within(sheet).getByRole('button', { name: '没有账户？注册' })).toBeVisible();
+      await userEvent.click(within(sheet).getByRole('button', { name: '关闭认证面板' }));
+      await userEvent.click(screen.getByRole('button', { name: '登录' }));
+      expect(await screen.findByText('使用你的私有密钥登录')).toBeVisible();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 
   describe('Unauthenticated user interactions', () => {
