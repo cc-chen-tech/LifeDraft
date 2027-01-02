@@ -69,6 +69,29 @@ def test_pdf_chinese_wrap_titles_and_footers_do_not_drop_content():
     assert chapters[1].text == "他问：“明早八点要是有人来收钥匙，"
 
 
+def test_toc_cover_and_explicit_publisher_pages_are_not_story_content():
+    from src.services.story_import.source import pdf_chapters
+
+    result = pdf_chapters(
+        [
+            "回水渡\n文 / 阿禾",
+            "目录\n第一章 最后一班 …… 3\n第二章 缺角 …… 4",
+            "第一章 最后一班\n我的手里只有一把钥匙。",
+            "第二章 缺角\n周叔说：“明早要是有人来，",
+            "版权页\n版权所有，未经许可不得转载。",
+        ]
+    )
+    assert [c.title for c in result] == ["第一章 最后一班", "第二章 缺角"]
+    assert result[-1].text.endswith("有人来，")
+
+
+def test_chapter_header_repeated_on_the_next_page_does_not_create_a_second_chapter():
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(["第一章 最后一班\n我从口袋里取", "第一章 最后一班\n出那把钥匙。"])
+    assert one.text == "我从口袋里取出那把钥匙。"
+
+
 def test_unheaded_pdf_keeps_first_and_last_line_including_numbers():
     from src.services.story_import.source import pdf_chapters
 
@@ -200,6 +223,32 @@ def test_mobile_chapter_headings_ignore_embedded_buttons_and_stop_at_story_body(
     assert result[-1].text == "阿禾把书放下。\n\n周叔来了。"
 
 
+def test_book_heading_and_inline_next_chapter_controls_cannot_replace_the_target_ending():
+    chapters = read(
+        {
+            "/novel/1": "<h1>回水渡</h1><article><h2>第一章 渡口</h2>灯熄了。</article>",
+            "/novel/2": "<h1>回水渡</h1><article><h2>第二章 问路</h2><p>风停了。</p>"
+            '<a href="1">上一章：第一章 渡口</a><a href="3">下一章：第三章 剧透</a></article>',
+        },
+        "/novel/2",
+    )
+    assert [(c.title, c.text) for c in chapters] == [
+        ("第一章 渡口", "灯熄了。"),
+        ("第二章 问路", "风停了。"),
+    ]
+
+
+def test_embedded_next_chapter_does_not_become_part_of_the_source():
+    (one,) = read(
+        {
+            "/1": '<h1>第一章</h1><div id="content"><p>铃响了。</p>'
+            "<h2>第二章 新的一天</h2><p>她终于见到了父亲。</p></div>"
+        },
+        "/1",
+    )
+    assert one.text == "铃响了。"
+
+
 def test_shared_host_different_book_indices_are_not_concatenated():
     from src.services.story_import.source import ImportProblem
 
@@ -303,6 +352,25 @@ def test_site_enforces_robots_and_pins_https_peer_on_redirect(monkeypatch):
                     status=200,
                     preload_content=False,
                 )
+            if path in ("/latest", "/contents"):
+                return HTTPResponse(
+                    BytesIO(b""),
+                    status=302,
+                    preload_content=False,
+                    headers={"Location": "/book/2" if path == "/latest" else "/book/index"},
+                )
+            if path.startswith("/book/"):
+                html = {
+                    "/book/2": '<h1>第二章</h1><article>灯灭了。</article><a href="/contents">目录</a>',
+                    "/book/index": '<a href="1">第一章</a><a href="2">第二章</a>',
+                    "/book/1": "<h1>第一章</h1><article>灯亮了。</article>",
+                }[path]
+                return HTTPResponse(
+                    BytesIO(html.encode()),
+                    status=200,
+                    preload_content=False,
+                    headers={"Content-Type": "text/html"},
+                )
             location = "/private" if path == "/public" else "https://external.example/abc"
             return HTTPResponse(
                 BytesIO(b""), status=302, headers={"Location": location}, preload_content=False
@@ -315,3 +383,9 @@ def test_site_enforces_robots_and_pins_https_peer_on_redirect(monkeypatch):
         with pytest.raises(ImportProblem):
             site(HOST + path)
     assert seen == ["/robots.txt", "/public", "/redirect"]
+    from src.services.story_import.web import read_web
+
+    site.delay = 0
+    chapters = read_web(HOST + "/latest", retrieve=site)
+    assert [c.text for c in chapters] == ["灯亮了。", "灯灭了。"]
+    assert seen[3:] == ["/latest", "/book/2", "/contents", "/book/index", "/book/1"]

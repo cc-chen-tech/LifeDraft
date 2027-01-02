@@ -4,12 +4,13 @@ import re
 import socket  # re-exported for network boundary tests
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Optional, Union
 from urllib.parse import urljoin, urlsplit
 
 import urllib3
 from bs4 import BeautifulSoup, Tag
 
-from .fetch import UNAVAILABLE, Site, public_address, validate_url
+from .fetch import UNAVAILABLE, Document, Site, public_address, validate_url
 from .source import (INCOMPLETE, MAX_CHAPTERS, MAX_CHARS, TOO_LONG, Chapter,
                      ImportProblem, chapter_number, validate_chapters)
 
@@ -32,6 +33,7 @@ _CONTROLS = {
         "前一章",
         "上一节",
     },
+    "next": {"下一章", "下章", "下一回", "下一节", "nextchapter", "next"},
     "back": {"上一页", "上页", "previouspage", "prevpage"},
     "more": {"下一页", "下页", "nextpage"},
     "index": {
@@ -69,14 +71,15 @@ _ARTICLE = (
 
 @dataclass
 class Page:
+    url: str
     title: str
     book: str
     text: str
     links: dict[str, str]
-    position: tuple[int, int] | None
+    position: Optional[tuple[int, int]]
 
 
-def _dom(raw: str | bytes) -> BeautifulSoup:
+def _dom(raw: Union[str, bytes]) -> BeautifulSoup:
     if isinstance(raw, bytes):
         try:
             raw = raw.decode("utf-8-sig")
@@ -85,22 +88,44 @@ def _dom(raw: str | bytes) -> BeautifulSoup:
     return BeautifulSoup(raw, "html.parser")
 
 
-def _control(link: Tag) -> str | None:
+def _control(link: Tag) -> Optional[str]:
     label = re.sub(
         r"[\s<>«»‹›→←【】《》]", "", link.get_text() or str(link.get("aria-label", ""))
     ).lower()
     for key, names in _CONTROLS.items():
-        if label in names:
+        if label in names or re.split(r"[:：]", label, 1)[0] in names:
             return key
+    if "next" in (link.get("rel") or []):
+        return "next"
     if "prev" in (link.get("rel") or []) and not re.search(r"下一|next", label):
         return "previous"
     return None
 
 
+def _truncate_embedded_chapters(root: Tag, title: str) -> None:
+    # Some continuous-scroll readers preload the next chapter in this same container.
+    selected = chapter_number(title)
+    for node in root.select("h1, h2, h3, .chapter-title, .chapter-name"):
+        number = chapter_number(node.get_text(strip=True)[:180])
+        if number is None or number == selected:
+            continue
+        if selected is None or number < selected:
+            raise ImportProblem(INCOMPLETE)
+        boundary = node
+        while boundary is not root and boundary.parent is not None:
+            for sibling in list(boundary.next_siblings):
+                sibling.extract()
+            boundary = boundary.parent
+        node.decompose()
+        return
+
+
 def _page(dom: BeautifulSoup, url: str) -> Page:
-    heading = dom.select_one(".chapter-title, #chaptertitle, h1, .read-title, .chapter-name")
-    if not heading:
-        heading = dom.select_one("h2, title")
+    headings = dom.select(".chapter-title, #chaptertitle, .read-title, .chapter-name, h1, h2")
+    heading = next(
+        (h for h in headings if chapter_number(h.get_text(strip=True)[:180]) is not None),
+        headings[0] if headings else dom.select_one("title"),
+    )
     if not heading:
         raise ImportProblem(INCOMPLETE)
     for action in heading.select("a, button, script, small"):
@@ -114,10 +139,19 @@ def _page(dom: BeautifulSoup, url: str) -> Page:
         raise ImportProblem(INCOMPLETE)
     book_name = dom.select_one('meta[property="og:novel:book_name"], meta[name="book_name"]')
     book = str(book_name.get("content", "")).strip() if book_name else ""
+    root = next((tag for sel in _ARTICLE if (tag := dom.select_one(sel))), None)
+    if root is None:
+        raise ImportProblem(INCOMPLETE)
+    _truncate_embedded_chapters(root, title)
+    if any(parent is root for parent in heading.parents):
+        heading.extract()
     links: dict[str, str] = {}
     for a in dom.select("a[href], link[rel=prev][href]"):
         key = _control(a)
         if not key:
+            continue
+        if key == "next":
+            a.decompose()
             continue
         href = str(a["href"]).strip()
         if not href or href.startswith(("#", "javascript:")) or a.get("aria-disabled") == "true":
@@ -128,9 +162,6 @@ def _page(dom: BeautifulSoup, url: str) -> Page:
         links[key] = target
         if a.name == "a":
             a.decompose()
-    root = next((tag for sel in _ARTICLE if (tag := dom.select_one(sel))), None)
-    if root is None:
-        raise ImportProblem(INCOMPLETE)
     for tag in root.select(
         "style, script, noscript, template, svg, aside, form, nav, footer, header, iframe, "
         "h1, .chapter-title, .chapter-name, .recommend, .ads, .advertisement, .comments, "
@@ -148,7 +179,7 @@ def _page(dom: BeautifulSoup, url: str) -> Page:
     body = "\n\n".join(lines)
     if not body or _RESTRICTED.search(body):
         raise ImportProblem(INCOMPLETE)
-    return Page(title, book, body, links, pos)
+    return Page(url, title, book, body, links, pos)
 
 
 def _earlier(directory: BeautifulSoup, base: str, target: str, host: str) -> list[str]:
@@ -172,7 +203,10 @@ def _earlier(directory: BeautifulSoup, base: str, target: str, host: str) -> lis
 
 class Reader:
     def __init__(
-        self, host: str, retrieve: Callable[[str], str | bytes], check: Callable[[], None]
+        self,
+        host: str,
+        retrieve: Callable[[str], Union[str, bytes, Document]],
+        check: Callable[[], None],
     ):
         self.host = host
         self.retrieve = retrieve
@@ -182,16 +216,23 @@ class Reader:
         self.directory = ""
         self.chars = 0
 
-    def fetch(self, url: str) -> BeautifulSoup:
+    def fetch(self, url: str) -> tuple[BeautifulSoup, str]:
         url = validate_url(url, self.host)
         if url in self.visited or len(self.visited) >= 500:
             raise ImportProblem(INCOMPLETE)
         self.visited.add(url)
         self.check()
-        return _dom(self.retrieve(url))
+        result = self.retrieve(url)
+        if isinstance(result, Document):
+            final = validate_url(result.url, self.host)
+            if final != url and final in self.visited:
+                raise ImportProblem(INCOMPLETE)
+            self.visited.add(final)
+            return _dom(result.body), final
+        return _dom(result), url
 
     def page(self, url: str) -> Page:
-        page = _page(self.fetch(url), url)
+        page = _page(*self.fetch(url))
         if self.book and page.book and self.book != page.book:
             raise ImportProblem(INCOMPLETE)
         self.book = self.book or page.book
@@ -208,7 +249,6 @@ class Reader:
 
     def chapter(self, url: str) -> tuple[Chapter, str, dict[str, str]]:
         page = self.page(url)
-        first_url = url
         parts = [page]
         for edge, direction in ((0, "back"), (-1, "more")):
             while link := parts[edge].links.get(direction):
@@ -216,7 +256,6 @@ class Reader:
                 if extra.title != page.title or len(parts) >= 32:
                     raise ImportProblem(INCOMPLETE)
                 if direction == "back":
-                    first_url = link
                     parts.insert(0, extra)
                 else:
                     parts.append(extra)
@@ -226,7 +265,7 @@ class Reader:
         if len(set(p.text for p in parts)) != len(parts):
             raise ImportProblem(INCOMPLETE)
         chapter = Chapter(page.title, "\n\n".join(p.text for p in parts))
-        return chapter, first_url, parts[0].links
+        return chapter, parts[0].url, parts[0].links
 
     def read(self, target: str) -> list[Chapter]:
         chapters: list[Chapter] = []
@@ -240,7 +279,8 @@ class Reader:
                 continue
             if "index" in links and chapter_number(chapter.title) != 0:
                 index = links["index"]
-                paths = _earlier(self.fetch(index), index, validate_url(start), self.host)
+                directory, base = self.fetch(index)
+                paths = _earlier(directory, base, start, self.host)
                 if len(paths) + len(chapters) > MAX_CHAPTERS:
                     raise ImportProblem(TOO_LONG)
                 chapters = [self.chapter(path)[0] for path in paths] + chapters
@@ -253,14 +293,14 @@ class Reader:
 def read_web(
     url: str,
     *,
-    retrieve: Callable[[str], str | bytes] | None = None,
+    retrieve: Optional[Callable[[str], Union[str, bytes, Document]]] = None,
     check: Callable[[], None] = lambda: None,
 ) -> list[Chapter]:
     url = validate_url(url)
     host = urlsplit(url).netloc
     try:
         check()
-        return Reader(host, retrieve or Site(host), check).read(url)
+        return Reader(host, retrieve or Site(host, check), check).read(url)
     except ImportProblem:
         raise
     except (OSError, urllib3.exceptions.HTTPError, ValueError, RecursionError):

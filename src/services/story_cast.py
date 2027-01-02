@@ -17,6 +17,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from src.api.schemas import StoryCastUpdate
 from src.database.models import Game, GameState, StoryCast
+from src.services.story_import.archive import ARCHIVE_WEEK
 from src.services import story_voice_design as design
 from src.services.character_timbre import active_recipe, recipe
 from src.services.minimax_voice_catalog import (
@@ -703,6 +704,11 @@ def prepare(
     initial = dict(game.initial_state or {})
     state = projected
     day = context.get("day_index")
+    # An imported chapter's week/round pair is a media address only. Cast it
+    # before day zero, without bringing later characters or ages into the reading.
+    if context.get("source_type") == "history_round" and context["week"] == ARCHIVE_WEEK:
+        state = initial
+        day = -1
     if state is None:
         query = db.query(GameState).filter(
             GameState.game_id == game.game_id, GameState.week <= context["week"]
@@ -714,11 +720,7 @@ def prepare(
             )
         snapshot = query.order_by(GameState.week.desc(), GameState.state_id.desc()).first()
         state = dict(snapshot.state_json) if snapshot else initial
-    years = (
-        max(0, (context.get("day_index") or 0) // 365)
-        if context.get("day_index") is not None
-        else max(0, context["week"] // 52)
-    )
+    years = max(0, day // 365 if day is not None else context["week"] // 52)
     data = {**initial, **state}
     if initial.get("age") is not None:
         data["age"] = initial["age"]

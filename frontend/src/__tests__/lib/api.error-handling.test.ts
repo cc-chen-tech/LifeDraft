@@ -114,6 +114,13 @@ describe('API Error Handling', () => {
       expect(mockLocalStorage.removeItem).not.toHaveBeenCalled();
     });
 
+    it('does not discard a normal save for a late import permission or progress response', async () => {
+      global.fetch = jest.fn(() => mockFetchResponse({ message: 'Unauthorized' }, 401, false));
+      await expect(api.storyImports.access()).rejects.toMatchObject({status: 401});
+      await expect(api.storyImports.status("a".repeat(32))).rejects.toMatchObject({status: 401});
+      expect(mockLocalStorage.removeItem).not.toHaveBeenCalled();
+    });
+
     it('silently handles 401 on /collection/* endpoints without triggering logout', async () => {
       global.fetch = jest.fn(() =>
         mockFetchResponse({ message: 'Unauthorized' }, 401, false)

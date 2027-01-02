@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from datetime import datetime
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
@@ -24,14 +25,14 @@ class ImportStatus(BaseModel):
 
     job_id: str
     status: str
-    game_id: int | None
+    game_id: Optional[int]
     message: str
     retryable: bool
 
 
 class ImportAccess(BaseModel):
     available: bool
-    job: ImportStatus | None
+    job: Optional[ImportStatus]
 
 
 def _member(user_id: int = Depends(get_current_user), db: Session = Depends(get_session)) -> int:

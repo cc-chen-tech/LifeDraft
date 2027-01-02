@@ -4,6 +4,9 @@ import ipaddress
 import re
 import socket
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Optional
 from urllib.parse import quote, urldefrag, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -17,7 +20,7 @@ MAX_HTML = 2 * 1024 * 1024
 AGENT = "Story101Reader"
 
 
-def validate_url(raw: str, origin: str | None = None) -> str:
+def validate_url(raw: str, origin: Optional[str] = None) -> str:
     try:
         url = urlsplit(raw)
         host = (url.hostname or "").encode("idna").decode("ascii").lower()
@@ -60,10 +63,17 @@ def public_address(host: str) -> str:
     return str(min(ips, key=lambda ip: ip.version))
 
 
+@dataclass(frozen=True)
+class Document:
+    url: str
+    body: bytes
+
+
 class Site:
     """The upstream TCP peer is fixed before request construction, including on redirects."""
 
-    def __init__(self, host: str):
+    def __init__(self, host: str, check: Callable[[], None] = lambda: None):
+        self.check = check
         self.host = host
         self.deadline = time.monotonic() + 150
         self.remaining = 32 * 1024 * 1024
@@ -71,7 +81,7 @@ class Site:
         self.next_request = 0.0
         self.delay = 0.25
         data = self._get(f"https://{host}/robots.txt", robots=True)
-        self.robots.parse(data.decode("utf-8-sig", "replace").splitlines())
+        self.robots.parse(data.body.decode("utf-8-sig", "replace").splitlines())
         delay = self.robots.crawl_delay(AGENT)
         if delay:
             self.delay = float(delay)
@@ -79,7 +89,7 @@ class Site:
         if limit and limit.requests:
             self.delay = max(self.delay, limit.seconds / limit.requests)
 
-    def _get(self, url: str, *, robots: bool = False) -> bytes:
+    def _get(self, url: str, *, robots: bool = False) -> Document:
         for _ in range(4):
             url = validate_url(urldefrag(url).url, self.host)
             if not robots and not self.robots.can_fetch(AGENT, url):
@@ -87,6 +97,7 @@ class Site:
             if max(time.monotonic(), self.next_request) >= self.deadline:
                 raise ImportProblem(UNAVAILABLE)
             time.sleep(max(0, self.next_request - time.monotonic()))
+            self.check()
             peer = public_address(self.host)
             parts = urlsplit(url)
             path = urlunsplit(("", "", parts.path, parts.query, ""))
@@ -112,7 +123,7 @@ class Site:
                         url = urljoin(url, str(redirect))
                         continue
                     if robots and response.status in (404, 410):
-                        return b""
+                        return Document(url, b"")
                     mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
                     if (
                         response.status != 200
@@ -131,8 +142,8 @@ class Site:
                         ):
                             raise ImportProblem(UNAVAILABLE)
                         body.extend(block)
-                    return bytes(body)
+                    return Document(url, bytes(body))
         raise ImportProblem(UNAVAILABLE)
 
-    def __call__(self, url: str) -> bytes:
+    def __call__(self, url: str) -> Document:
         return self._get(url)

@@ -69,6 +69,12 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
 
   const handleError = useCallback((err: unknown) => {
     const status = (err as {status?: number})?.status;
+    if (status === 401) {
+      setMember(null);
+      setJob(null);
+      setError("当前登录已失效，请刷新后重新登录。");
+      return;
+    }
     if (status === 403) {
       setMember(false);
       setJob(null);
@@ -99,7 +105,7 @@ export function StoryImportEntry({ userId, verified, open, onOpenChange, onLogin
       } catch (err) {
         if (stopped) return;
         handleError(err);
-        if (![403, 404].includes((err as {status?: number})?.status ?? 0)) timer = setTimeout(poll, 5000);
+        if (![401, 403, 404].includes((err as {status?: number})?.status ?? 0)) timer = setTimeout(poll, 5000);
       }
     };
     timer = setTimeout(poll, open ? 1200 : 6000);

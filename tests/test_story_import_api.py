@@ -76,6 +76,24 @@ def test_eligibility_does_not_inherit_another_capability(api):
     assert not api.provider.call_json.called
 
 
+def test_release_probe_validates_the_live_environment_without_logging_ids(api, capsys, monkeypatch):
+    from pathlib import Path
+
+    script = (
+        Path("scripts/deploy.sh")
+        .read_text()
+        .split("<<'CHECK_IMPORT'\n", 1)[1]
+        .split("\nCHECK_IMPORT", 1)[0]
+    )
+    monkeypatch.setenv("EXPECTED_IMPORT_MEMBERS", "MEMBER01")
+    exec(script, {})
+    output = capsys.readouterr().out
+    assert "1 configured, 1 active" in output and "MEMBER01" not in output
+    monkeypatch.setenv("EXPECTED_IMPORT_MEMBERS", "")
+    with pytest.raises(SystemExit, match="mismatch"):
+        exec(script, {})
+
+
 def test_single_flight_replay_and_owner_scope_before_and_after_delivery(api, monkeypatch):
     from src.database.models import StoryArchive, StoryImportJob
     from src.services.story_import import jobs
@@ -141,6 +159,21 @@ def test_single_flight_replay_and_owner_scope_before_and_after_delivery(api, mon
 def test_pdf_through_http_keeps_source_and_continuation_once(api):
     from src.services.story_import import jobs
 
+    def english(**kwargs):
+        result = fake_provider(**kwargs)
+        if "profile" in result:
+            result["profile"].update(player_name="Ivy", people=[], places=[], items=[])
+        else:
+            result["text"] = (
+                "“Look under the bench.” I pushed my hand under the slats. A ferry ticket was stuck between the two boards."
+            )
+            result["options"] = [
+                {"text": "Read the date", "likely_choice": True},
+                {"text": "Call the captain", "likely_choice": False},
+            ]
+        return result
+
+    api.provider.call_json.side_effect = english
     raw = pdf_bytes(["Chapter 1 The ferry", "I hid my ticket.", "Someone said,"])
     res = api.post(
         PATH,
@@ -153,8 +186,14 @@ def test_pdf_through_http_keeps_source_and_continuation_once(api):
     assert not jobs.read_web.called
     with SessionLocal() as db:
         saved = db.query(GameState).one()
+        assert db.get(Game, saved.game_id).language == "en"
+        assert saved.state_json["language"] == "en"
+        assert all(
+            '"language": "en"' in call.kwargs["user_prompt"]
+            for call in api.provider.call_json.call_args_list
+        )
         assert saved.state_json["current_event_data"]["event_description"].startswith(
-            "Someone said,你"
+            "Someone said, “Look"
         )
         history = api.get(f"/api/games/{saved.game_id}/prior-chapters", headers=auth(1)).json()
         assert history[0]["event_description"] == "I hid my ticket."

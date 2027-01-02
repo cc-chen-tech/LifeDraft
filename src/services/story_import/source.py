@@ -6,6 +6,7 @@ import subprocess  # nosec B404
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import pypdf
 
@@ -35,7 +36,7 @@ _HEADING = re.compile(
 )
 
 
-def chapter_number(title: str) -> int | None:
+def chapter_number(title: str) -> Optional[int]:
     match = _HEADING.match(title.strip())
     if not match:
         return None
@@ -100,8 +101,10 @@ _PAGE = re.compile(
 )
 
 
-def pdf_chapters(pages: list[str]) -> list[Chapter]:
+def _body_lines(pages: list[str]) -> list[str]:
+    """Discard only recognizable front/back matter, not a short last line."""
     lines: list[str] = []
+    header = ""
     for i, page in enumerate(pages, 1):
         if not page.strip():
             continue
@@ -111,7 +114,43 @@ def pdf_chapters(pages: list[str]) -> list[Chapter]:
                 rows.pop(pos)
         if not any(rows):
             continue
+        clean = [r for r in rows if r]
+        if (
+            not lines
+            and len(clean) <= 4
+            and i < len(pages)
+            and all(len(r) < 60 for r in clean)
+            and any(re.match(r"^(?:作者[：:]|文\s*/|著者[：:]|by\s+)", r, re.I) for r in clean)
+            and not any(_HEADING.match(r) or re.search(r"[。！？]", r) for r in clean)
+        ):
+            continue
+        if (
+            not lines
+            and re.fullmatch(r"目\s*[录錄]|(?:table of )?contents", clean[0], re.I)
+            and i < len(pages)
+            and all(
+                len(r) < 100 and _HEADING.match(r) and not re.search(r"[。！？]", r)
+                for r in clean[1:]
+            )
+        ):
+            continue
+        if (
+            lines
+            and clean[0] in ("版权页", "版權頁", "Copyright")
+            and re.search(r"版权所有|版權所有|ISBN|All rights reserved", page, re.I)
+        ):
+            continue
+        if header and rows[0] == header and len(rows) > 1:
+            rows.pop(0)
+        for row in rows:
+            if _HEADING.match(row) and len(row) <= 90 and not re.search(r"[。！？；，]", row):
+                header = row
         lines.extend(rows)
+    return lines
+
+
+def pdf_chapters(pages: list[str]) -> list[Chapter]:
+    lines = _body_lines(pages)
     chapters: list[Chapter] = []
     title = ""
     body: list[str] = []

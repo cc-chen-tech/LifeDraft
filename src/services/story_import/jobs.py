@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Optional
 from uuid import uuid4
 
 from sqlalchemy import or_
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 TTL = timedelta(hours=24)
 LEASE = timedelta(minutes=12)
 BUSY = ("reading", "analyzing", "writing")
-_pool: ThreadPoolExecutor | None = None
+_pool: Optional[ThreadPoolExecutor] = None
 _lock = threading.Lock()
 _scheduled: set[str] = set()
 
@@ -88,7 +88,7 @@ def _save(db: Session, job: Job, draft: dict[str, Any], saved: dict[str, Any]) -
         user_id=job.user_id,
         initial_state=saved,
         is_public=False,
-        language="zh",
+        language=draft["language"],
         narrative_style_id=saved.get("narrative_style_id"),
         constraint_level=saved["constraint_level"],
     )

@@ -299,6 +299,13 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
+      // A background membership check or poll can finish after the reader
+      // has resumed a different game. It must not clear or redirect that game.
+      if (response.status === 401 && url.startsWith('/story-imports') &&
+          (options?.method ?? 'GET') === 'GET') {
+        throw Object.assign(new Error(errorMessage), { status: response.status });
+      }
+
       // A failed optional video lookup must not interrupt the active game session.
       if (response.status === 401 && url.startsWith('/story-video/')) {
         throw Object.assign(new Error(errorMessage), { status: response.status });

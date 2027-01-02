@@ -88,6 +88,29 @@ docker compose -p "${COMPOSE_PROJECT}" -f docker-compose.ecs.yml exec -T nginx c
     | cmp nginx/ecs-nginx.conf -
 echo "Running Nginx config matches release."
 
+# Verify the independent allowlist in the actual backend without logging
+# account identifiers, starting a paid job or opening anyone's saved stories.
+docker compose -p "${COMPOSE_PROJECT}" -f docker-compose.ecs.yml exec -T \
+    -e EXPECTED_IMPORT_MEMBERS="${STORY_IMPORT_MEMBER_PUBLIC_IDS:-}" backend python - <<'CHECK_IMPORT'
+import os
+
+from sqlalchemy import inspect
+from src.database.models import SessionLocal, StoryArchive, StoryImportJob, User
+from src.services.story_import.jobs import available
+
+expected = os.environ["EXPECTED_IMPORT_MEMBERS"]
+if os.getenv("STORY_IMPORT_MEMBER_PUBLIC_IDS", "") != expected:
+    raise SystemExit("Story import membership configuration mismatch")
+members = set(filter(None, expected.split(",")))
+with SessionLocal() as db:
+    schema = inspect(db.get_bind())
+    if not all(schema.has_table(t.__tablename__) for t in (StoryArchive, StoryImportJob)):
+        raise SystemExit("Missing story import tables")
+    users = db.query(User.user_id).filter(User.public_id.in_(members)).all()
+    active = sum(available(db, uid) for (uid,) in users)
+    print(f"Story import membership: {len(members)} configured, {active} active")
+CHECK_IMPORT
+
 # 检查本机 API，公开地址由 GitHub Actions 的后续 Smoke test 验证
 echo "Performing local API health check..."
 curl -fsS http://localhost/api/health > /dev/null
