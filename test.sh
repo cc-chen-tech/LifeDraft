@@ -425,6 +425,10 @@ run_mypy() {
     
     echo -e "${YELLOW}运行 mypy 严格静态类型检查...${NC}"
     MYPY_STRICT_TARGETS=(
+        src/services/membership.py
+        src/services/membership_operator.py
+        src/api/routers/membership.py
+        src/api/services/chapter_access.py
         src/observability/diagnostics.py
         src/observability/story_logging.py
         src/observability/request_context.py
@@ -437,10 +441,6 @@ run_mypy() {
         src/services/story_tts_provider.py
         src/services/story_voice_reading.py
         src/services/story_sleep.py
-        src/services/membership.py
-        src/services/membership_operator.py
-        src/api/routers/membership.py
-        src/api/services/chapter_access.py
         src/services/story_cast.py
         src/services/story_cast_render.py
         src/services/story_dialogue.py

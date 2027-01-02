@@ -76,22 +76,22 @@ export default function WelcomePage() {
   const [error, setError] = useState("");
   const [showPrivateId, setShowPrivateId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const membershipIntent = useRef(false);
+  const [membershipIntent, setMembershipIntent] = useState(false);
   const followedInvite = useRef(false);
   useEffect(() => {
     if (!authChecked) return;
     if (!followedInvite.current) {
       followedInvite.current = true;
       if (new URLSearchParams(window.location.search).get("membership") === "1") {
-        membershipIntent.current = true;
+        setMembershipIntent(true);
         if (!userId) setAuthMode("login");
       }
     }
-    if (membershipIntent.current && userId && !authMode && !showPrivateId) {
-      membershipIntent.current = false;
+    if (membershipIntent && userId && !authMode && !showPrivateId) {
+      setMembershipIntent(false);
       openMembership();
     }
-  }, [authChecked, userId, authMode, showPrivateId]);
+  }, [authChecked, userId, authMode, showPrivateId, membershipIntent]);
   const displayNameWithinLimit = isWithinInputLimit(displayName, INPUT_LIMITS.name);
   const displayNameRemaining = INPUT_LIMITS.name - unicodeCharacterLength(displayName);
 
@@ -309,9 +309,9 @@ export default function WelcomePage() {
         open={authMode !== null && !showPrivateId}
         onOpenChange={(open) => {
           if (!open) {
-            membershipIntent.current = false;
             setAuthMode(null);
             setError("");
+            setMembershipIntent(false);
           }
         }}
       >
@@ -339,12 +339,14 @@ export default function WelcomePage() {
 
             <SheetHeader className="p-0 pr-12 text-left">
               <SheetTitle className="text-[var(--text-primary)]">
-                {authMode === "register" ? "创建账户" : "登录"}
+                {authMode === "register" ? "创建账户" : membershipIntent ? "会员邀请" : "登录"}
               </SheetTitle>
               <SheetDescription className="text-[var(--text-secondary)]">
                 {authMode === "register"
                   ? "输入一个显示名称开始你的人生旅程"
-                  : "使用你的私有密钥登录"}
+                  : membershipIntent
+                    ? "已有账户请用私有密钥登录，第一次来请先注册。兑换码在登录后填写。"
+                    : "使用你的私有密钥登录"}
               </SheetDescription>
             </SheetHeader>
 

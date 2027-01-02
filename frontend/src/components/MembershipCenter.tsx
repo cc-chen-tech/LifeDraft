@@ -28,14 +28,13 @@ function Balance({ account }: { account: Account }) {
       <p className="text-xl font-semibold text-[var(--text-primary)]">
         {remaining == null ? "限量试运营" : remaining > 0 ? `还可续写 ${remaining} 章` : "本期章节已用完"}
       </p>
-      {!account.enrolled && <p>首次兑换即加入试运营，此后生成新章会扣除章数，用完后需续购。旧故事可随时阅读。</p>}
+      {!account.enrolled && <p>首次兑换即加入试运营。章数用完需续购，旧故事仍可读。</p>}
       {account.active_plan && until && (
         <p>{account.active_plan === "starter" ? names.starter : names.monthly}余 {paid} 章，{expiry(until)} 到期（北京时间）</p>
       )}
       {remaining != null && remaining > paid && (
         <p>免费体验还剩 {remaining - paid} 章{paid ? "，优先使用付费章节。" : "，长期有效。"}</p>
       )}
-      {account.pending_plan && <p>你有一个待兑换的码。遗失请联系邀请人补发，无需重复付款。</p>}
       {remaining === 0 && <p>兑换后可继续原来的故事。已保存的章节仍可阅读和重听。</p>}
     </div>
   );
@@ -103,6 +102,7 @@ function MembershipContent() {
     }>暂时无法读取会员信息，请确认已登录。</FeedbackNotice>
   );
   if (!account) return <p role="status">正在读取会员信息…</p>;
+  const pending = account.plans.find(plan => plan.plan === account.pending_plan);
 
   return (
     <>
@@ -114,9 +114,17 @@ function MembershipContent() {
           {copied ? <><Check />已复制</> : <><Copy />复制</>}
         </Button>
       </div>
-      <p className="text-sm leading-6">
-        请先向邀请人确认名额和收款方式，核实到账后发码。只需提供公开 ID，请勿发送登录密钥。
-      </p>
+      {pending ? (
+        <p className="text-sm leading-6">
+          {names[pending.plan]} {pending.chapters} 章待兑换。遗失请联系邀请人补发，无需重复付款。
+        </p>
+      ) : account.paid_remaining > 0 ? (
+        <p>付费章节用完或到期后可续购，无需提前付款。</p>
+      ) : (
+        <p className="text-sm leading-6">
+          先向邀请人确认名额和收款方式，到账后领码。只发公开 ID，请勿发送登录密钥。
+        </p>
+      )}
       <form className="grid gap-2" onSubmit={activate}>
         <label htmlFor="membership-code" className="font-medium text-[var(--text-primary)]">兑换码</label>
         <div className="flex gap-2">
@@ -135,7 +143,7 @@ function MembershipContent() {
           {account.plans.map(plan => (
             <li key={plan.plan} className="grid grid-cols-[1fr_auto_4.25rem] items-center gap-2 py-2.5 tabular-nums">
               <span className="text-[var(--text-primary)]">{names[plan.plan]}
-                {plan.plan === "trial" && account.enrolled && <span className="ml-2 text-xs">不可再领</span>}
+                {plan.plan === "trial" && account.enrolled && <span className="ml-2 text-xs">不可领取</span>}
                 {plan.plan === "starter" && <span className="ml-2 text-xs text-[var(--warning-foreground)]">
                   {account.pending_plan === "starter" ? "待兑换" : account.starter_available ? "仅限首次" : "不可再购"}
                 </span>}

@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useSleepMode } from "@/hooks/game/useSleepMode";
+import { openMembership } from "@/lib/membership";
 import type { GameEvent } from "@/lib/types";
 
 function chapter(day: number, recommended = [day % 3]): GameEvent {
@@ -32,6 +33,20 @@ it.each([3, 5, 10] as const)("listens to %i days including today, consuming only
   act(() => { expect(result.current.advance()).toBe(false); });
   expect(result.current.days).toBeNull();
   expect(onChoice.mock.calls.flat()).toEqual([1, 2, 0, 1, 2, 0, 1, 2, 0].slice(0, days - 1));
+});
+
+it("does not spend a new pass on a sleep run interrupted by the membership prompt", () => {
+  const { result, rerender, base, onChoice } = start();
+  act(() => { expect(result.current.advance()).toBe(true); });
+  rerender({ ...base, phase: "choosing" });
+  act(() => { openMembership(); });
+  rerender(base);
+  // After redeeming the reader chooses manually. The earlier run is over.
+  rerender({ ...base, phase: "choosing" });
+  rerender({ ...base, dayIndex: 8, event: chapter(8) });
+  expect(result.current.days).toBeNull();
+  act(() => { expect(result.current.advance()).toBe(false); });
+  expect(onChoice).toHaveBeenCalledTimes(1);
 });
 
 it.each([[], [0, 1]])("never guesses when recommendation flags are ambiguous: %j", (...indexes) => {

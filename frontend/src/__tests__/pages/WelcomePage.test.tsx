@@ -111,6 +111,22 @@ describe('WelcomePage', () => {
     });
   });
 
+  it('distinguishes a membership invitation from a login key before signing in', async () => {
+    userSpy.spies.fetchMe.mockResolvedValue(undefined);
+    window.history.replaceState(null, '', '/?membership=1');
+    try {
+      render(<WelcomePage />);
+      const sheet = await screen.findByRole('dialog', { name: '会员邀请' });
+      expect(sheet).toHaveTextContent('兑换码在登录后填写');
+      expect(within(sheet).getByRole('button', { name: '没有账户？注册' })).toBeVisible();
+      await userEvent.click(within(sheet).getByRole('button', { name: '关闭认证面板' }));
+      await userEvent.click(screen.getByRole('button', { name: '登录' }));
+      expect(await screen.findByText('使用你的私有密钥登录')).toBeVisible();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   describe('Unauthenticated user interactions', () => {
     it('shows login/register buttons when not authenticated', () => {
       render(<WelcomePage />);

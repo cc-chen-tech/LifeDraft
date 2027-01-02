@@ -46,10 +46,17 @@ test('a reader can join by invitation, activate a verified payment and reopen th
   await expect(panel.getByText('还可续写 3 章')).toBeVisible();
   await expect(field).toHaveValue('');
   const paidCode = issue(user.public_id, true);
+  await page.reload();
+  await expect(page.getByRole('button', { name: '登出' })).toBeVisible();
+  await open.click();
+  await expect(panel).toContainText('首购包 10 章待兑换');
+  await expect(panel).toContainText('无需重复付款');
+  await expect(panel).not.toContainText('确认名额和收款方式');
   await field.fill(paidCode);
   await submit.click();
   await expect(panel.getByText('还可续写 13 章')).toBeVisible();
   await expect(panel.getByText(/^首购包余 10 章，.*到期/)).toBeVisible();
+  await expect(panel).not.toContainText('确认名额和收款方式');
   await expect(field).toHaveValue('');
   await field.fill(paidCode);
   await submit.click();

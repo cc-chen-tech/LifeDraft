@@ -1,6 +1,7 @@
 "use client";
 
 import { useLayoutEffect, useMemo, useState } from "react";
+import { OPEN_MEMBERSHIP } from "@/lib/membership";
 import { choiceSourceDigest } from "@/lib/storySource";
 import type { GameEvent } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
@@ -35,6 +36,13 @@ interface Run {
 // but is never saved with a story, in the browser, or in voice preferences.
 export function useSleepMode({ gameId, branch, dayIndex, event, phase, blocked, onChoice }: Source): SleepMode {
   const [run, setRun] = useState<Run | null>(null);
+  useLayoutEffect(() => {
+    // A denied choice can leave a pending handoff. A later manual decision
+    // must not resume that run against newly redeemed chapters.
+    const stop = () => setRun(null);
+    window.addEventListener(OPEN_MEMBERSHIP, stop);
+    return () => window.removeEventListener(OPEN_MEMBERSHIP, stop);
+  }, []);
   const ready = !blocked && phase === "options" && gameId != null && dayIndex != null &&
     event != null && event.save_branch === branch;
   const digest = useMemo(() => ready && run ? choiceSourceDigest(event) : undefined, [ready, event, run]);
