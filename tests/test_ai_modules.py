@@ -585,7 +585,7 @@ class TestAIClient:
         from src.ai.client import AIClient
 
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = "  Hello World  "
 
         mock_client = Mock()
@@ -602,7 +602,7 @@ class TestAIClient:
         from src.ai.client import AIClient
 
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = "summary"
         mock_client = Mock()
         mock_client.chat.completions.create.return_value = mock_response
@@ -621,7 +621,7 @@ class TestAIClient:
         from src.ai.client import AIClient
 
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = '{"key": "value"}'
 
         mock_client = Mock()
@@ -638,11 +638,11 @@ class TestAIClient:
         from src.ai.client import AIClient
 
         chunk1 = Mock(usage=None)
-        chunk1.choices = [Mock(finish_reason=None)]
+        chunk1.choices = [Mock(finish_reason=None, delta=Mock(refusal=None))]
         chunk1.choices[0].delta.content = "Hello"
 
         chunk2 = Mock(usage=None)
-        chunk2.choices = [Mock(finish_reason="stop")]
+        chunk2.choices = [Mock(finish_reason="stop", delta=Mock(refusal=None))]
         chunk2.choices[0].delta.content = " World"
 
         mock_client = Mock()
@@ -661,7 +661,7 @@ class TestAIClient:
         from src.ai.client import AIClient
 
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = "OK"
 
         mock_client = Mock()
@@ -699,7 +699,7 @@ class TestProfileSynthesizer:
         from src.ai.profile_synthesizer import ProfileSynthesizer
 
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = json.dumps(
             {
                 "behavioral_traits": ["冲突回避型", "善于倾听"],
