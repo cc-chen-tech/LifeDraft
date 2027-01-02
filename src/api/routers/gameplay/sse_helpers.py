@@ -1377,6 +1377,10 @@ def _settle_daily_choice(
             resolution = replace(resolution, next_event=None, invalid_reason="source_mismatch")
             result = settle()
         # A duplicate returns the historical result without calling persist.
+        # A ready recommendation becomes the next chapter in this commit.
+        # It bypasses both normal generation and the late prefetch worker.
+        if persisted and result.get("prefetch_hit") and get_feature("daily_world_projection_v1"):
+            _enqueue_accepted_daily_projection(game_id, game_loop.current_event, live)
         if persisted and resolution is not None and resolution.next_event is None:
             try:
                 finalize_choice_prefetch(resolution)
