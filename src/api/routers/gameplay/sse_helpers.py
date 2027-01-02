@@ -36,6 +36,9 @@ from src.game.story_edit import (
 )
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.api.deps import get_db
+from src.api.services.chapter_access import ends_story
+from src.database.models import Game
+from src.services.membership import QuotaExhausted, can_generate
 from src.api.services.event_generation_operation import (
     EventGenerationConflict,
     EventGenerationKey,
@@ -631,7 +634,7 @@ def _persist_generated_event_state(
                         outcome="passed" if persisted else "failed", persisted=persisted,
                         error_code=None if persisted else "PERSISTENCE_FAILED")
         return persisted
-    except EventGenerationConflict:
+    except (EventGenerationConflict, QuotaExhausted):
         raise
     except Exception as exc:
         emit_diagnostic("story_persistence", phase="save", outcome="failed", error=exc,
@@ -781,7 +784,9 @@ def _generation_failure(
         exc, quality_level=getattr(quality, "value", quality),
         operation_id=operation.operation_id,
     ).to_dict()
-    if isinstance(exc, EventGenerationConflict):
+    if isinstance(exc, QuotaExhausted):
+        failure.update(code=exc.code, summary=str(exc), detail=str(exc), retryable=True)
+    elif isinstance(exc, EventGenerationConflict):
         failure.update(code="STALE_EVENT_REVISION", summary=STALE, detail=STALE, retryable=False)
     elif (
         failure["code"] == GenerationFailureCode.INVALID_STORY_STRUCTURE.value
@@ -1296,6 +1301,9 @@ def _settle_daily_choice(
 
     def guard(db: Any) -> bool:
         require_owner()
+        game = db.get(Game, game_id)
+        if game is not None and not ends_story(source) and not can_generate(db, game.user_id):
+            raise QuotaExhausted()
         if sleep_mode:
             from src.services.story_sleep import sleep_mode_available
 
@@ -1521,6 +1529,8 @@ async def stream_choice(
             if wait is not None:
                 wait.finish(outcome="timeout" if timed_out else "failed")
             failure: Dict[str, Any] = {"error": str(error)}
+            if isinstance(error, QuotaExhausted):
+                failure.update(code=error.code, retryable=False)
             if not timed_out and isinstance(error, _DailyChoiceNotCommitted):
                 failure.update(
                     code="DAILY_CHOICE_NOT_COMMITTED", source_digest=error.source_digest,

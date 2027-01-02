@@ -144,6 +144,78 @@
         ]
       }
     },
+    "/api/membership": {
+      "get": {
+        "tags": [
+          "Membership"
+        ],
+        "summary": "Membership",
+        "operationId": "membership_api_membership_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/membership/redeem": {
+      "post": {
+        "tags": [
+          "Membership"
+        ],
+        "summary": "Activate",
+        "operationId": "activate_api_membership_redeem_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedemptionResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/games": {
       "post": {
         "tags": [
@@ -7814,6 +7886,114 @@
         ],
         "title": "MakeChoiceRequest"
       },
+      "MembershipStatus": {
+        "properties": {
+          "public_id": {
+            "type": "string",
+            "title": "Public Id"
+          },
+          "enrolled": {
+            "type": "boolean",
+            "title": "Enrolled"
+          },
+          "premium": {
+            "type": "boolean",
+            "title": "Premium"
+          },
+          "active_plan": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Plan"
+          },
+          "pending_plan": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Plan"
+          },
+          "starter_available": {
+            "type": "boolean",
+            "title": "Starter Available"
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining"
+          },
+          "paid_remaining": {
+            "type": "integer",
+            "title": "Paid Remaining"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "plans": {
+            "items": {
+              "$ref": "#/components/schemas/Plan"
+            },
+            "type": "array",
+            "title": "Plans",
+            "default": [
+              {
+                "plan": "trial",
+                "price_fen": 0,
+                "chapters": 3
+              },
+              {
+                "plan": "starter",
+                "price_fen": 990,
+                "chapters": 10,
+                "days": 30
+              },
+              {
+                "plan": "monthly",
+                "price_fen": 2990,
+                "chapters": 30,
+                "days": 30
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "public_id",
+          "enrolled",
+          "premium",
+          "active_plan",
+          "pending_plan",
+          "starter_available",
+          "remaining",
+          "paid_remaining",
+          "expires_at"
+        ],
+        "title": "MembershipStatus"
+      },
       "MessageResponse": {
         "properties": {
           "message": {
@@ -7995,6 +8175,46 @@
           "enabled"
         ],
         "title": "OwnedStory"
+      },
+      "Plan": {
+        "properties": {
+          "plan": {
+            "type": "string",
+            "enum": [
+              "trial",
+              "starter",
+              "monthly"
+            ],
+            "title": "Plan"
+          },
+          "price_fen": {
+            "type": "integer",
+            "title": "Price Fen"
+          },
+          "chapters": {
+            "type": "integer",
+            "title": "Chapters"
+          },
+          "days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          }
+        },
+        "type": "object",
+        "required": [
+          "plan",
+          "price_fen",
+          "chapters",
+          "days"
+        ],
+        "title": "Plan"
       },
       "PortraitCandidateBatchResponse": {
         "properties": {
@@ -8622,6 +8842,135 @@
         ],
         "title": "RecognizedEntityWrite",
         "description": "New entity write payload; response and stored entity models stay permissive."
+      },
+      "RedeemRequest": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "RedeemRequest"
+      },
+      "RedemptionResult": {
+        "properties": {
+          "public_id": {
+            "type": "string",
+            "title": "Public Id"
+          },
+          "enrolled": {
+            "type": "boolean",
+            "title": "Enrolled"
+          },
+          "premium": {
+            "type": "boolean",
+            "title": "Premium"
+          },
+          "active_plan": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Plan"
+          },
+          "pending_plan": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Plan"
+          },
+          "starter_available": {
+            "type": "boolean",
+            "title": "Starter Available"
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining"
+          },
+          "paid_remaining": {
+            "type": "integer",
+            "title": "Paid Remaining"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "plans": {
+            "items": {
+              "$ref": "#/components/schemas/Plan"
+            },
+            "type": "array",
+            "title": "Plans",
+            "default": [
+              {
+                "plan": "trial",
+                "price_fen": 0,
+                "chapters": 3
+              },
+              {
+                "plan": "starter",
+                "price_fen": 990,
+                "chapters": 10,
+                "days": 30
+              },
+              {
+                "plan": "monthly",
+                "price_fen": 2990,
+                "chapters": 30,
+                "days": 30
+              }
+            ]
+          },
+          "already_redeemed": {
+            "type": "boolean",
+            "title": "Already Redeemed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "public_id",
+          "enrolled",
+          "premium",
+          "active_plan",
+          "pending_plan",
+          "starter_available",
+          "remaining",
+          "paid_remaining",
+          "expires_at",
+          "already_redeemed"
+        ],
+        "title": "RedemptionResult"
       },
       "RegenerateCharacterImageRequest": {
         "properties": {

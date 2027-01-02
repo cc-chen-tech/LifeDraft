@@ -24,6 +24,7 @@ import { checkSessionOnNextFrame, useUserStore } from "@/stores/useUserStore";
 import { useGameStore } from "@/stores/useGameStore";
 import type { GameListItem } from "@/lib/types";
 import { useHydration } from "@/hooks/useHydration";
+import { openMembership } from "@/lib/membership";
 import {
   isWithinInputLimit,
   unicodeCharacterLength,
@@ -75,6 +76,22 @@ export default function WelcomePage() {
   const [error, setError] = useState("");
   const [showPrivateId, setShowPrivateId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const membershipIntent = useRef(false);
+  const followedInvite = useRef(false);
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!followedInvite.current) {
+      followedInvite.current = true;
+      if (new URLSearchParams(window.location.search).get("membership") === "1") {
+        membershipIntent.current = true;
+        if (!userId) setAuthMode("login");
+      }
+    }
+    if (membershipIntent.current && userId && !authMode && !showPrivateId) {
+      membershipIntent.current = false;
+      openMembership();
+    }
+  }, [authChecked, userId, authMode, showPrivateId]);
   const displayNameWithinLimit = isWithinInputLimit(displayName, INPUT_LIMITS.name);
   const displayNameRemaining = INPUT_LIMITS.name - unicodeCharacterLength(displayName);
 
@@ -265,6 +282,9 @@ export default function WelcomePage() {
           {isAuthenticated ? (
             <div className="flex flex-wrap items-center justify-center gap-1 text-sm text-[var(--text-secondary)]">
               <span className="px-2">欢迎回来，{user?.display_name || "旅行者"}</span>
+              <Button variant="quiet" size="touch" className="text-[var(--warning-foreground)]" onClick={openMembership}>
+                会员中心
+              </Button>
               <Button variant="quiet" size="touch" onClick={logout}>
                 登出
               </Button>
@@ -289,6 +309,7 @@ export default function WelcomePage() {
         open={authMode !== null && !showPrivateId}
         onOpenChange={(open) => {
           if (!open) {
+            membershipIntent.current = false;
             setAuthMode(null);
             setError("");
           }

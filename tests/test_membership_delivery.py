@@ -1,0 +1,200 @@
+"""Meter only playable saved chapters, independent of transport or speculative work."""
+
+import pytest
+
+from src.database.models import SessionLocal, User
+from src.services import daily_recommended_prefetch as prefetch
+from src.services.membership import (QuotaExhausted, consume_chapter, issue,
+                                     redeem, status)
+from tests import test_daily_chapter_prefetch as chapters
+from tests import test_story_sleep_mode as sleep
+from tests.story_commit_fixture import (GENERATION,  # noqa: F401
+                                        isolated_story_settings, refuse_write,
+                                        saved_story)
+from tests.story_snapshot_fixture import (before_provider_reply,  # noqa: F401
+                                          client, db_engine, snapshots)
+
+pytestmark = pytest.mark.integration
+game = chapters.game
+reader_session = sleep.reader_session
+reader = sleep.reader
+
+
+def _enroll(uid, *, spent=0, paid=False):
+    with SessionLocal.begin() as db:
+        owner = db.get(User, uid)
+        owner.public_id = "READER01"
+        db.flush()
+        offer = ("starter", 990, "pay-0123456789") if paid else ("trial", 0, None)
+        redeem(db, uid, issue(db, owner.public_id, *offer))
+        for n in range(spent):
+            consume_chapter(db, uid, 300, f"slot-{n}")
+
+
+def _remaining(uid):
+    with SessionLocal() as db:
+        return status(db, uid).remaining
+
+
+@pytest.mark.usefixtures("isolated_story_settings")
+class TestGeneratedChapters:
+    @pytest.mark.parametrize("daily", [True, False])
+    async def test_real_generation_and_saved_session_replay_cost_one_chapter(self, daily):
+        with saved_story(*GENERATION, daily=daily, current=False) as (game_id, uid, loop, calls):
+            _enroll(uid, spent=2)
+            url = f"/api/games/{game_id}"
+            async with client(uid) as api:
+                first = await api.post(f"{url}/event-sync")
+                assert first.status_code == 200, first.text
+                assert _remaining(uid) == 0
+                assert (
+                    first.json()["event_id"]
+                    == snapshots(game_id)[-1]["current_event_data"]["event_id"]
+                )
+                count = len(calls)
+                replay = await api.get(f"{url}/event", headers={"Last-Event-ID": "0"})
+                assert "event: complete" in replay.text and len(calls) == count > 0
+                assert _remaining(uid) == 0
+
+    async def test_out_of_quota_stops_both_routes_before_provider_and_progress(self):
+        with saved_story(*GENERATION, current=False) as (game_id, uid, loop, calls):
+            _enroll(uid, spent=3)
+            initial = snapshots(game_id)
+            url = f"/api/games/{game_id}"
+            async with client(uid) as api:
+                for result in [await api.post(f"{url}/event-sync"), await api.get(f"{url}/event")]:
+                    assert result.status_code == 402
+                    assert result.json()["detail"]["code"] == "CHAPTER_QUOTA_EXHAUSTED"
+            assert not calls and snapshots(game_id) == initial
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_another_game_spends_last_chapter_during_generation(self, streaming):
+        with saved_story(*GENERATION, *GENERATION, current=False) as (game_id, uid, loop, calls):
+            _enroll(uid, spent=2)
+
+            def spend_elsewhere():
+                with SessionLocal.begin() as db:
+                    consume_chapter(db, uid, 999, "another-game")
+
+            url = f"/api/games/{game_id}"
+            async with client(uid) as api:
+                with before_provider_reply(loop, spend_elsewhere):
+                    if streaming:
+                        result = await api.get(f"{url}/event")
+                        assert "event: error" in result.text and "event: story" not in result.text
+                    else:
+                        result = await api.post(f"{url}/event-sync")
+                        assert result.status_code == 402
+                    assert "CHAPTER_QUOTA_EXHAUSTED" in result.text
+                assert calls and loop.current_event is None and _remaining(uid) == 0
+                assert snapshots(game_id)[-1]["resume_view"]["phase"] == "failed"
+                with SessionLocal.begin() as db:
+                    redeem(db, uid, issue(db, "READER01", "starter", 990, "pay-12345678"))
+                result = await api.post(f"{url}/event-sync")
+                assert result.status_code == 200 and _remaining(uid) == 9
+
+    async def test_replacing_existing_text_and_recovering_the_reply_do_not_double_charge(self):
+        with saved_story(*GENERATION, current=True) as (game_id, uid, loop, calls):
+            _enroll(uid)
+            url = f"/api/games/{game_id}/regenerate-stream"
+            async with client(uid) as api:
+                assert "event: complete" in (await api.get(url)).text
+                assert (
+                    "event: complete" in (await api.get(url, headers={"Last-Event-ID": "0"})).text
+                )
+            assert calls and loop.current_event.revision == 2 and _remaining(uid) == 3
+
+
+class TestRecommendedChapters:
+    @pytest.fixture(autouse=True)
+    def _switches(self):
+        from config.feature_flags import reset_features, set_feature
+
+        set_feature("daily_timeline_v2", True)
+        set_feature("daily_recommended_prefetch", True)
+        set_feature("daily_recommended_tts_prefetch", False)
+        set_feature("daily_world_projection_v1", False)
+        set_feature("daily_choice_payoff", False)
+        try:
+            yield
+        finally:
+            reset_features()
+
+    @pytest.mark.parametrize("route", ["choice", "choice-sync"])
+    def test_sleep_and_repeated_choice_consume_only_the_promoted_chapter(
+        self,
+        reader,
+        reader_session,
+        game,
+        route,
+        monkeypatch,
+    ):
+        monkeypatch.delenv(sleep.GRANT)
+        uid = reader_session.user_id
+        _enroll(uid, paid=True, spent=9)
+        chapters._ready(*chapters._claim(game))
+        source = sleep.story_source_digest(game.current_event, game.player_state.save_branch)
+        assert _remaining(uid) == 1
+        result = sleep._submit(reader, game, route)
+        assert result.status_code == 200 and "event: error" not in result.text
+        assert chapters._saved(game)["current_event_data"]["event_id"] == "day-1-event"
+        assert _remaining(uid) == 0
+        replay = reader.post(
+            f"/{game.game_id}/{route}",
+            headers={"X-Story-Source-Branch": "original", "X-Story-Source-SHA256": source},
+            json={"event_id": "day-0-event", "revision": 1, "option_index": 1, "sleep_mode": True},
+        )
+        assert replay.status_code != 402
+        assert len(chapters._saved(game)["day_history"]) == 1 and _remaining(uid) == 0
+
+    def test_late_worker_only_spends_when_its_chapter_is_published(self, reader_session, game):
+        uid = reader_session.user_id
+        _enroll(uid)
+        task_id, token = chapters._claim(game)
+        assert not chapters._choose(game, session=reader_session)["prefetch_hit"]
+        chapters._ready(task_id, token)
+        assert _remaining(uid) == 3
+        assert prefetch.probe_demanded_prefetch(game_id=game.game_id, game_loop=game).event
+        assert _remaining(uid) == 2
+
+    def test_rejected_save_rolls_back_charge_and_prefetch_together(self, reader_session, game):
+        uid = reader_session.user_id
+        _enroll(uid)
+        chapters._ready(*chapters._claim(game))
+        with refuse_write(game.game_id), pytest.raises(
+            RuntimeError, match="daily_choice_persistence_failed"
+        ):
+            chapters._choose(game, session=reader_session)
+        assert _remaining(uid) == 3 and not chapters._saved(game)["day_history"]
+        assert chapters._choose(game, session=reader_session)["prefetch_hit"]
+        assert _remaining(uid) == 2
+
+    @pytest.mark.parametrize("route", ["choice", "choice-sync"])
+    def test_zero_balance_keeps_current_menu_and_never_starts_speculation(
+        self,
+        reader,
+        reader_session,
+        game,
+        route,
+    ):
+        uid = reader_session.user_id
+        _enroll(uid, spent=3)
+        pending = []
+        task = prefetch.ensure_daily_recommended_prefetch(
+            game_id=game.game_id,
+            game_loop=game,
+            user_id=uid,
+            submitter=pending.append,
+        )
+        assert task is None and not pending
+        denied = sleep._submit(reader, game, route, sleep=False)
+        assert (
+            denied.status_code == 402
+            and denied.json()["detail"]["code"] == "CHAPTER_QUOTA_EXHAUSTED"
+        )
+        with pytest.raises(QuotaExhausted):
+            chapters._choose(game, session=reader_session)
+        assert (
+            not chapters._saved(game)["day_history"]
+            and game.current_event.event_id == "day-0-event"
+        )

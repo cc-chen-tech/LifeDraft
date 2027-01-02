@@ -3,6 +3,7 @@
  */
 
 import { reportDiagnostic } from './remote-log';
+import { QUOTA_EXHAUSTED, quotaExhausted } from './membership';
 import { storyBranchHeaders } from './storySource';
 import type { components } from '@/types/api-generated';
 
@@ -313,6 +314,12 @@ async function fetchSSEWithRetry(
 
     try {
       const response = await fetch(input, init);
+      if (response.status === 402) {
+        const body = await response.json().catch(() => null);
+        if (body?.detail?.code === QUOTA_EXHAUSTED) {
+          throw Object.assign(new Error(body.detail.message), { code: QUOTA_EXHAUSTED });
+        }
+      }
       if (response.ok || !shouldRetrySSEResponse(response.status) || attempt === maxRetries - 1) {
         if (!response.ok) reportDiagnostic('sse_http_failed', { operationId, gameId, phase: 'transport', httpStatus: response.status, attempt: attempt + 1 });
         return response;
@@ -322,6 +329,7 @@ async function fetchSSEWithRetry(
       callbacks.onConnectionStatus?.('reconnecting');
       callbacks.onReconnecting?.(attempt + 1, maxRetries);
     } catch (error) {
+      if (quotaExhausted(error)) throw error;
       if (init.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
         throw error;
       }

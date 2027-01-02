@@ -36,6 +36,7 @@ from src.game.weekly_choices import valid_published_menu as _valid_published_men
 from src.game.weekly_choices import weekly_slot_blocked, weekly_source
 from src.game.state import PlayerState
 from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
+from src.services.membership import QuotaExhausted, publish_chapter
 
 STALE = "故事版本已更新，请重新读取已保存的章节。"
 
@@ -595,6 +596,10 @@ class GenerationSnapshot:
                 for owner in (latest, live):
                     value = _merge_current_value(field, before, value, getattr(owner, field))
                 setattr(candidate, field, value)
+            # A rewrite, a menu repair, and a failed attempt all retain the
+            # original chapter. Only the first complete publication is metered.
+            if publishes_chapter and not is_complete_daily_event(self.source.current_event_data):
+                publish_chapter(db, self.game_id, (candidate.current_event_data or {})["event_id"])
             # Intermediate generating/failed markers are not playable outcomes.
             if self.regeneration_receipt_id and candidate.resume_view is None:
                 if not is_complete_daily_event(candidate.current_event_data):
@@ -615,6 +620,8 @@ class GenerationSnapshot:
                     expected_state_id=restore_ids[0] if restore_ids else None,
                     commit_guard=story_commit_owner(self.loop, self.session, self.game_id), **checks,
                 )
+            except QuotaExhausted:
+                raise
             except StaleGameState as exc:
                 if exc.args == ("daily_chapter_length_changed",):
                     raise ChapterLengthChanged(STALE) from exc

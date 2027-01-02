@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import ErrorReporter from "@/components/ErrorReporter";
+import { MembershipCenter } from "@/components/MembershipCenter";
 import { AppShell } from "@/components/story101";
 import "./globals.css";
 
@@ -26,6 +27,7 @@ export default function RootLayout({
       <body className="font-sans antialiased">
         <ErrorReporter />
         <AppShell>{children}</AppShell>
+        <MembershipCenter />
       </body>
     </html>
   );
