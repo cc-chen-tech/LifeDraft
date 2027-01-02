@@ -448,3 +448,22 @@ def test_prefetch_with_a_score_derived_cast_cannot_be_reused(length):
     if length == "listen":
         old = hashlib.sha256(("daily-listen-v2:" + old).encode()).hexdigest()
     assert prefetch.canonical_prefetch_fingerprint(state, event)[:64] != old
+
+
+@pytest.mark.parametrize("length", ["standard", "listen"])
+def test_listening_guide_separates_prefetch_only_for_listening(length):
+    state, event = _state(), _event()
+    state.daily_chapter_length = length
+    keys = ("daily_enrichment_history", "daily_story_evidence", "daily_world_projection_v1", "daily_choice_payoff")
+    for key in keys:
+        set_feature(key, True)
+    set_feature("daily_listening_guide", False)
+    baseline = prefetch.canonical_prefetch_fingerprint(state, event)
+    set_feature("daily_listening_guide", True)
+    experiment = prefetch.canonical_prefetch_fingerprint(state, event)
+    assert (baseline[:64] != experiment[:64]) == (length == "listen")
+    assert (baseline[64:] != experiment[64:]) == (length == "listen")
+    for flag in keys[:-1]:
+        set_feature(flag, False)
+        assert prefetch.canonical_prefetch_fingerprint(state, event) == baseline
+        set_feature(flag, True)

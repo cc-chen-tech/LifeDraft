@@ -29,6 +29,7 @@ from config.prompts.story_prompts import (
     build_scene_cast_reminder,
     resolve_protagonist_name,
 )
+from src.ai.listening_context import ListeningContext, listening_context
 from src.ai.listening_revision import ListeningRevision, listening_editor_context
 from src.ai.budgets import (
     ABSOLUTE_MAX_NARRATIVE_CHARS,
@@ -1059,40 +1060,60 @@ class StoryGenerator:
                     f"{round_context}\n\n{resolved_prompt_context}"
                 ).strip()
 
-        # The closing instructions already contain yesterday's full text.
-        # Count it once so earlier amendments still fit in the evidence budget.
-        daily_instructions = (
-            build_daily_story_mode_constraint(
-                daily_source, character_settings, language, history_context=round_context
+        daily_context = daily_review_context(player_state, language) if daily_mode else ""
+        hints = self._gather_narrative_hints(player_state, character_settings, language=language)
+
+        def writer(context: str, references: Optional[ListeningContext] = None) -> str:
+            daily_instructions = (
+                build_daily_story_mode_constraint(
+                    daily_source, character_settings, language, history_context=context,
+                    prior_record=references.yesterday if references else "",
+                )
+                if daily_mode else ""
             )
-            if daily_mode else ""
-        )
-        prompt = get_round_event_prompt(
-            player_state,
-            language,
-            round_number,
-            round_context,
-            character_settings,
-            daily_instructions=daily_instructions,
-            relationship_events=relationship_events,
-            historical_weekly_summary=None,
-            historical_yearly_summary=None,
-            game_date_info=game_date_info,
-            pending_storylines=pending_storylines,
-            established_facts=established_facts,
-            # A previous weekly story still protects against repetition, but
-            # cannot instruct the model to continue it on a calendar day.
-            last_event_concluded=daily_mode or last_event_concluded,
-            last_round_full_story="" if daily_mode else last_round_full_story,
-            activated_foreshadowing=activated_foreshadowing,
-            character_habits=character_habits,
-            world_model=world_model,
-            new_character=new_character,
-            overused_phrases=overused_phrases,  # ★ 注入动态禁用列表
-            style_constraints=style_constraints,
-            quality_level=self.quality_level.value,
-            **self._gather_narrative_hints(player_state, character_settings, language=language),
-        )
+            return get_round_event_prompt(
+                player_state,
+                language,
+                round_number,
+                context,
+                character_settings,
+                daily_instructions=daily_instructions,
+                listening_references=references.references if references else "",
+                relationship_events=relationship_events,
+                historical_weekly_summary=None,
+                historical_yearly_summary=None,
+                game_date_info=game_date_info,
+                pending_storylines=pending_storylines,
+                established_facts=established_facts,
+                # A previous weekly story still protects against repetition, but
+                # cannot instruct the model to continue it on a calendar day.
+                last_event_concluded=daily_mode or last_event_concluded,
+                last_round_full_story="" if daily_mode else last_round_full_story,
+                activated_foreshadowing=activated_foreshadowing,
+                character_habits=character_habits,
+                world_model=world_model,
+                new_character=new_character,
+                overused_phrases=overused_phrases,
+                style_constraints=style_constraints,
+                quality_level=self.quality_level.value,
+                **hints,
+            ) + daily_instructions
+
+        # Render twice locally when a guide is available, but only issue one
+        # writer call. Compare the actual change, including the replaced scene
+        # direction, before adding the same prior story to the first review.
+        prompt = writer(round_context)
+        if (
+            daily_context and language == "zh" and narrative_budget is not None
+            and narrative_budget.listening and narrative_budget.validation_call_limit
+            and not self._quality_profile.skip_ai_consistency_check
+        ):
+            guide = listening_context(player_state, round_context, world_model)
+            if guide:
+                proposed = writer(guide.background, guide)
+                if guide.fits(prompt, proposed):
+                    prompt = proposed
+                    daily_context = guide.review_context(daily_context)
         generation_budget = (
             get_daily_generation_budget(self.quality_level.value)
             if daily_mode
@@ -1123,7 +1144,6 @@ class StoryGenerator:
             if narrative_budget is not None
             else generation_budget.allow_ai_consistency
         )
-        prompt += daily_instructions
 
         resume_view = player_state.get("resume_view")
         previous_failure = None
@@ -1158,7 +1178,6 @@ class StoryGenerator:
         # A valid action can have conditions even before the other person
         # agrees. Use the same accepted day as the reviewer, including in fast
         # mode where only the writer sees the terms.
-        daily_context = daily_review_context(player_state, language) if daily_mode else ""
         if daily_context and novelist == "story_chapter" and language == "zh":
             sys_prompt += "\n" + CHAPTER_ACTION_ZH
         history_prefix = self._long_history_prefix(player_state, sys_prompt + prompt)
