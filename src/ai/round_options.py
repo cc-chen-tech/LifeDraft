@@ -14,11 +14,14 @@ from src.ai.budgets import (
 )
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import is_plain_narrative
-from src.ai.option_generator import RESOURCE_EFFECT_LIMIT, OptionGenerator
+from src.ai.option_generator import (
+    RESOURCE_EFFECT_LIMIT,
+    OptionGenerator,
+    unverified_relationship_names,
+)
 from src.ai.prompt_sanitizer import sanitize_user_choice
-from src.ai.quick_validator import QuickValidator, quick_validate_story
+from src.ai.quick_validator import quick_validate_story
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
-from src.game.constants import GENERIC_CHARACTER_NAMES
 from src.game.effects import RESOURCE_EFFECT_KEYS
 from src.observability.diagnostics import emit_diagnostic
 
@@ -26,6 +29,63 @@ _MENU_ACTION = re.compile(
     r'^(?:请)?(?:点击|点按|按下|选择)\s*[「“【"]?(?:存档|读档|结束(?:本)?回合|下一回合)'
     r'[」”】"]?(?:按钮|键)?[。！!]*$'
 )
+
+
+def validation_people_names(
+    state: Optional[dict[str, Any]],
+    settings: Optional[dict[str, Any]],
+    *,
+    for_options: bool = False,
+) -> list[str]:
+    """The menu may update existing scores without adding people to the prose cast."""
+    from config.prompts._helpers import _collect_available_people
+    from config.prompts.story_prompts import _prompt_relationships, resolve_protagonist_name
+    from src.game.daily_timeline import is_daily_timeline
+
+    names = [
+        str(person.get("name") or "").strip()
+        for person in _collect_available_people(settings)
+        if str(person.get("name") or "").strip()
+    ]
+    hero = resolve_protagonist_name(state or {}, settings, None)
+    if hero and hero not in names:
+        names.append(hero)
+    if for_options and state and is_daily_timeline(state):
+        # Match the prompt, including the preset roster filter and zero-valued scores.
+        for name in _prompt_relationships(state, settings, hero):
+            if isinstance(name, str) and name.strip() and name not in names:
+                names.append(name)
+    return names
+
+
+def _daily_scores(
+    scores: dict[str, int], people: list[str], names: dict[str, set[str]],
+    roles: dict[str, set[str]], hidden: str, *, closed: bool,
+) -> dict[str, int]:
+    """Exact keys outrank spelling variants, then unique whole roles. Never sum aliases."""
+    candidates: dict[str, dict[int, set[int]]] = {}
+    for key, delta in scores.items():
+        folded = key.casefold()
+        if key in people:
+            recipient, rank = key, 0
+        elif folded in names or folded in roles:
+            matches = names.get(folded) or roles[folded]
+            if len(matches) != 1:
+                continue
+            recipient, rank = next(iter(matches)), 1 if folded in names else 2
+        elif closed:
+            continue
+        else:
+            # An open cast can also be supported by an unambiguous mention in the story.
+            recipient, rank = key, 0
+        if recipient != hidden:
+            candidates.setdefault(recipient, {}).setdefault(rank, set()).add(delta)
+    resolved = {}
+    for name, ranks in candidates.items():
+        best = ranks[min(ranks)]
+        if len(best) == 1:
+            resolved[name] = next(iter(best))
+    return resolved
 
 
 @dataclass
@@ -39,6 +99,59 @@ class RoundOptionRecovery:
     reasons: list[str] = field(default_factory=list)
     rejected: set[str] = field(default_factory=set, repr=False)
     fallback_count: int = 0
+
+    def prepare_daily_options(
+        self, options: list[EventOption], state: dict[str, Any],
+        *, screen_all: bool = True, roster_only: bool = False,
+    ) -> list[EventOption]:
+        """Keep safe actions. Only an unusable action needs a new menu slot."""
+        from config.prompts._helpers import _collect_available_people
+        from config.prompts.story_prompts import resolve_protagonist_name, uses_preset_daily_cast
+        from src.observability.story_delivery import note_option_repair
+
+        cast = _collect_available_people(self.character_settings)
+        closed = roster_only or uses_preset_daily_cast(state, self.character_settings)
+        hero = resolve_protagonist_name(state, self.character_settings, None)
+        # The hero is valid in a label. A derived namesake card cannot receive a
+        # score unless the author has declared that other person independently.
+        hidden = hero if not any(str(p.get("name")).strip() == hero for p in cast) else ""
+        names: dict[str, set[str]] = {}
+        roles: dict[str, set[str]] = {}
+        for name in self.available_people:
+            names.setdefault(name.casefold(), set()).add(name)
+        for person in cast:
+            role = str(person.get("role") or "").strip().casefold()
+            name = str(person.get("name") or "").strip()
+            if role and name in self.available_people:
+                roles.setdefault(role, set()).add(name)
+
+        usable = []
+        for option in options:
+            scores = option.effects.get("relationships", {})
+            if "relationships" not in option.effects and not screen_all:
+                # Do not promote unrelated shadow warnings to rejections on
+                # the unprotected path. All score-bearing options are checked.
+                usable.append(option)
+                continue
+            resolved = _daily_scores(scores, self.available_people, names, roles, hidden, closed=closed)
+            for key in unverified_relationship_names(
+                resolved, self.story, self.available_people, self.language, legacy_final=True,
+            ):
+                del resolved[key]
+            effects = dict(option.effects, relationships=resolved)
+            if not resolved:
+                del effects["relationships"]
+            candidate = option.model_copy(update={"effects": effects})
+            # An alias can change the recipient without changing the key count.
+            reason = "option_cast" if scores and not effects else self._rejection(candidate)
+            if reason:
+                self.reasons.append(reason)
+                self.rejected.add(option.text)
+                continue
+            if len(resolved) < len(scores):
+                note_option_repair()
+            usable.append(candidate)
+        return usable
 
     def screen(self, options: list[EventOption]) -> list[EventOption]:
         usable = []
@@ -63,16 +176,10 @@ class RoundOptionRecovery:
             return "option_unsafe"
         if not option.effects:
             return "option_effect_format"
-        for name in option.effects.get("relationships", {}):
-            if (
-                name not in self.available_people
-                and name not in GENERIC_CHARACTER_NAMES
-                and (
-                    name.casefold() not in self.story.casefold()
-                    or QuickValidator.only_embedded_title(name, self.story, self.language, self.available_people)
-                )
-            ):
-                return "option_cast"
+        if unverified_relationship_names(
+            option.effects.get("relationships", {}), self.story, self.available_people, self.language,
+        ):
+            return "option_cast"
         check = quick_validate_story(
             text, self.character_settings, self.available_people, language=self.language
         )

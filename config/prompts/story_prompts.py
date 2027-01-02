@@ -63,6 +63,14 @@ _CHINESE_NAME_RE = re.compile(r"^[\u4e00-\u9fff]{2,4}$")
 _PROTAGONIST_MARKER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})[（(]\s*玩家角色\s*[）)]")
 
 
+def uses_preset_daily_cast(state: Dict[str, Any], settings: Optional[Dict[str, Any]]) -> bool:
+    return bool(
+        is_daily_timeline(state)
+        and get_feature("daily_choice_payoff")
+        and extract_required_key_people(settings or {})
+    )
+
+
 def _prompt_relationships(
     state: Dict[str, Any], settings: Optional[Dict[str, Any]], protagonist: str,
 ) -> dict[str, Any]:
@@ -73,9 +81,7 @@ def _prompt_relationships(
     named person. Keep the original records for settlement and open casts.
     """
     scores = companion_context(state, "relationships", protagonist)
-    if not is_daily_timeline(state) or not get_feature("daily_choice_payoff"):
-        return scores
-    if not extract_required_key_people(settings or {}):
+    if not uses_preset_daily_cast(state, settings):
         return scores
     allowed = {
         person["name"].strip() for person in _collect_available_people(settings)
