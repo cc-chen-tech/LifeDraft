@@ -123,8 +123,8 @@ def test_only_listening_separates_both_halves_of_the_legacy_fingerprint(payoff):
     source = compute_projection_source_hash(event.event_description, event.options)
     payload = {"event": event.model_dump(mode="json"), "state": data}
     if payoff:
-        payload["writer"] = "choice-payoff-v3"
-        source = hashlib.sha256(("choice-payoff-v3:" + source).encode()).hexdigest()
+        payload["writer"] = "choice-payoff-v4"
+        source = hashlib.sha256(("choice-payoff-v4:" + source).encode()).hexdigest()
     prior = source + hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -427,8 +427,8 @@ def test_listening_cache_separates_conditional_actions_without_changing_the_othe
         payload = {"event": event.model_dump(mode="json"), "state": data, "chapter_length": "daily-listen-v1"}
         origin = source
         if payoff:
-            payload["writer"] = "choice-payoff-v3"
-            origin = hashlib.sha256(("choice-payoff-v3:" + source).encode()).hexdigest()
+            payload["writer"] = "choice-payoff-v4"
+            origin = hashlib.sha256(("choice-payoff-v4:" + source).encode()).hexdigest()
         old_source = hashlib.sha256(("daily-listen-v1:" + origin).encode()).hexdigest()
         old_payload = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -436,3 +436,15 @@ def test_listening_cache_separates_conditional_actions_without_changing_the_othe
         value = prefetch.canonical_prefetch_fingerprint(state, event)
         assert (value[:64] != old_source) == payoff
         assert (value[64:] != old_payload) == payoff
+
+
+@pytest.mark.parametrize("length", ["standard", "listen"])
+def test_prefetch_with_a_score_derived_cast_cannot_be_reused(length):
+    state, event = _state(), _event()
+    state.daily_chapter_length = length
+    set_feature("daily_choice_payoff", True)
+    digest = compute_projection_source_hash(event.event_description, event.options)
+    old = hashlib.sha256(("choice-payoff-v3:" + digest).encode()).hexdigest()
+    if length == "listen":
+        old = hashlib.sha256(("daily-listen-v2:" + old).encode()).hexdigest()
+    assert prefetch.canonical_prefetch_fingerprint(state, event)[:64] != old

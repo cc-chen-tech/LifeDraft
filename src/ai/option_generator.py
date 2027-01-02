@@ -30,6 +30,7 @@ from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
 from src.game.daily_transition import prepare_daily_option_transitions
+from src.game.relationship_authority import normalize_relationships_settings
 from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
 from src.observability.story_policy_shadow import observe_story
 
@@ -890,9 +891,8 @@ class OptionGenerator:
         if not character_settings:
             return
 
-        key_people = []
-        if "relationships" in character_settings:
-            key_people = character_settings["relationships"].get("key_people", [])
+        roster = normalize_relationships_settings(character_settings.get("relationships"))
+        key_people = [p for p in roster["key_people"] if isinstance(p, dict)]
 
         # Build list of valid names from key_people + family_members
         valid_names = [p.get("name", "") for p in key_people if p.get("name")]
