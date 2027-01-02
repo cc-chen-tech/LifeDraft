@@ -69,6 +69,30 @@ def test_pdf_chinese_wrap_titles_and_footers_do_not_drop_content():
     assert chapters[1].text == "他问：“明早八点要是有人来收钥匙，"
 
 
+def test_browser_pdf_glyphs_keep_chapter_names_places_and_unfinished_dialogue():
+    from src.services.story_import.source import pdf_chapters
+
+    # Some embedded font maps use the radical with the same glyph. In particular
+    # the simplified radical ⻚ has no Unicode compatibility decomposition.
+    chapters = pdf_chapters(
+        [
+            "第⼀章 末班\n我在回⽔渡⻅到⽗亲。\n第 1 ⻚",
+            "第⼆章 缺⻆\n⻩叔指着⻔上的①号牌，问：“如果明天还没找到，\n第 2 ⻚",
+        ]
+    )
+    assert [c.title for c in chapters] == ["第一章 末班", "第二章 缺角"]
+    assert chapters[0].text == "我在回水渡见到父亲。"
+    assert chapters[1].text == "黄叔指着门上的①号牌，问：“如果明天还没找到，"
+
+
+def test_pdf_ligatures_are_readable_without_rewriting_symbols_in_the_story():
+    from src.services.story_import.source import pdf_chapters
+
+    (chapter,) = pdf_chapters(["Chapter 1 The Oﬃce\nThe lights went oﬀ.\nI pressed Ⅳ，then"])
+    assert chapter.title == "Chapter 1 The Office"
+    assert chapter.text == "The lights went off.\n\nI pressed Ⅳ，then"
+
+
 def test_toc_cover_and_explicit_publisher_pages_are_not_story_content():
     from src.services.story_import.source import pdf_chapters
 

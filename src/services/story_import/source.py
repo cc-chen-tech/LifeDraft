@@ -4,9 +4,10 @@ import json
 import re
 import subprocess  # nosec B404
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import pypdf
 
@@ -100,6 +101,24 @@ _PAGE = re.compile(
     r"(?:第\s*\d+\s*页|[-—]\s*\d+\s*[-—]|(?:.*\s)?\d+\s*/\s*\d+|Page\s+\d+(?: of \d+)?)$", re.I
 )
 
+# Browser PDFs can map ordinary Han characters to visually identical radicals.
+# Fold just those glyphs and Latin ligatures. Normalizing all prose would also
+# change punctuation, circled numbers and other potentially meaningful clues.
+_PDF_GLYPHS: dict[int, Union[str, int]] = {
+    code: unicodedata.normalize("NFKC", chr(code))
+    for code in (*range(0x2E80, 0x2FD6), *range(0xFB00, 0xFB07))
+}
+# These additional glyph pairs from Chromium's embedded font maps do not
+# decompose under NFKC, including the page marker used by Chinese footers.
+_PDF_GLYPHS.update(
+    str.maketrans(
+        "⺃⺎⺏⺐⺒⺓⺔⺕⺙⺛⺞⺠⺢⺤⺦⺨⺫⺯⺱⺹⺺⺾⻁⻃⻄⻅⻆⻉⻋⻌"
+        "⻑⻒⻓⻔⻖⻘⻙⻚⻛⻜⻝⻟⻢⻣⻤⻥⻦⻧⻨⻩⻪⻫⻬⻭⻮⻰⻱⻲",
+        "乚兀尣尢巳幺彑彐攵旡歺民氺爫丬犭罒糹罓耂肀艹虎覀西见角贝车辶"
+        "長镸长门阝青韦页风飞食飠马骨鬼鱼鸟卤麦黄黾斉齐歯齿龙龜亀",
+    )
+)
+
 
 def _body_lines(pages: list[str]) -> list[str]:
     """Discard only recognizable front/back matter, not a short last line."""
@@ -108,7 +127,7 @@ def _body_lines(pages: list[str]) -> list[str]:
     for i, page in enumerate(pages, 1):
         if not page.strip():
             continue
-        rows = [line.strip() for line in page.strip().splitlines()]
+        rows = [line.strip() for line in page.translate(_PDF_GLYPHS).strip().splitlines()]
         for pos in (0, -1):
             if rows and (_PAGE.fullmatch(rows[pos]) or (len(rows) > 1 and rows[pos] == str(i))):
                 rows.pop(pos)
