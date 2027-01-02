@@ -456,3 +456,32 @@ def test_inconsistent_start_type_cannot_relabel_an_old_selection_as_yesterday():
         set_feature(_FLAG, True)
         assert not writing_choice_outcome(state)
         assert not daily_review_context(state, "zh")
+
+
+@pytest.mark.parametrize("level", ["fast", "expert", "master"])
+@pytest.mark.parametrize("source", ["accepted", "missing", "legacy", "disabled", "standard"])
+def test_the_writer_treats_an_accepted_condition_as_part_of_the_act_without_promoting_user_text(level, source):
+    from src.ai.budgets import GenerationCallTracker, resolve_daily_round_budget
+
+    review = json.dumps({"issues": [], "should_retry": False})
+    replies = [_STORY, _OPTIONS] if level == "fast" else [_STORY, review, _OPTIONS]
+    choice = "只在商家当面同意后才能把表交给修理铺"
+    with round_settings(), round_transport(*replies, day=1, quality=level) as session:
+        generate, args, _, requests, chunks = session
+        set_feature(_FLAG, source != "disabled")
+        set_feature("daily_listening_length", True)
+        prior = dict(_days(1, {})[0], choice=choice)
+        if source == "legacy":
+            prior["legacy_story_continuation"] = prior["event_description"]
+        state = args["player_state"]
+        state["day_history"] = [prior] if source != "missing" else []
+        state["daily_chapter_length"] = "standard" if source == "standard" else "listen"
+        args["generation_tracker"] = GenerationCallTracker(resolve_daily_round_budget(state, level, "zh"))
+        result = generate(**args)
+    assert len(requests) == len(replies) and chunks == [result.event_description]
+    system = [r["messages"][0]["content"] for r in requests]
+    assert all(choice not in s for s in system)
+    assert ("守住这条线的代价" in system[0]) == (source == "accepted")
+    assert all("守住这条线的代价" not in s for s in system[1:])
+    if source == "accepted":
+        assert choice in requests[0]["messages"][1]["content"]

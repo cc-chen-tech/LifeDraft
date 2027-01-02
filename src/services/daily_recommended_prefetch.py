@@ -85,12 +85,16 @@ def _with_current_length(db: Session, game_id: int, state: Any, language: str) -
     return state.model_copy(update={"daily_chapter_length": current})
 
 
+def _listening_writer() -> str:
+    return "daily-listen-v2" if get_feature("daily_choice_payoff") else "daily-listen-v1"
+
+
 def _prefetch_source(story: str, options: list[Any], *, listen: bool = False) -> str:
     digest = compute_projection_source_hash(story, options)
     if get_feature("daily_choice_payoff"):
         digest = hashlib.sha256(("choice-payoff-v3:" + digest).encode()).hexdigest()
     if listen:
-        digest = hashlib.sha256(("daily-listen-v1:" + digest).encode()).hexdigest()
+        digest = hashlib.sha256((_listening_writer() + ":" + digest).encode()).hexdigest()
     return digest
 
 
@@ -119,7 +123,7 @@ def canonical_prefetch_fingerprint(
         # Also separate legacy ready rows, which carry only the whole-state digest.
         payload["writer"] = "choice-payoff-v3"
     if listen:
-        payload["chapter_length"] = "daily-listen-v1"
+        payload["chapter_length"] = _listening_writer()
     encoded = json.dumps(
         payload,
         ensure_ascii=False,

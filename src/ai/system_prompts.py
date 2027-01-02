@@ -81,6 +81,13 @@ STORY_CHAPTER_ZH = (
     + "请为中文有声连载写完整一章，篇幅以本章要求为准。只返回故事正文，不要任何JSON格式。\n"
     + _NOVELIST_PROSE_ZH
 )
+# Static direction only. Player text belongs to the user message and must
+# never become part of the trusted instruction.
+CHAPTER_ACTION_ZH = (
+    "[MUST] 昨日选择只说明主角要做的事和自定的条件。"
+    "请把条件写成行动发生的方式：先后、在场的人、许可、时辰，在第一次真的动手时就要对。"
+    "约人一起做，不能自己先做完再给对方看。若条件未成，写出守住这条线的代价。其他人可以拒绝。不能擅自替主角反悔。"
+)
 STORY_NOVELIST_EN = (
     _NOVELIST_RULES_EN
     + "Write a vivid story based on user requirements. Return only the story text, no JSON format. "

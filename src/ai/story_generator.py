@@ -79,7 +79,7 @@ from src.ai.story_validation import (
     ValidationFinding,
     findings_from_legacy,
 )
-from src.ai.system_prompts import get_system_prompt
+from src.ai.system_prompts import CHAPTER_ACTION_ZH, get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
 from src.game.daily_timeline import is_first_daily_day, legacy_position_day_index, weekly_slot
 from src.observability.story_policy_shadow import observe_story
@@ -1155,6 +1155,12 @@ class StoryGenerator:
         # Step 1: Generate story text (with optional streaming)
         novelist = "story_chapter" if narrative_budget is not None and narrative_budget.listening else "story_novelist"
         sys_prompt = get_system_prompt(novelist, language)
+        # A valid action can have conditions even before the other person
+        # agrees. Use the same accepted day as the reviewer, including in fast
+        # mode where only the writer sees the terms.
+        daily_context = daily_review_context(player_state, language) if daily_mode else ""
+        if daily_context and novelist == "story_chapter" and language == "zh":
+            sys_prompt += "\n" + CHAPTER_ACTION_ZH
         history_prefix = self._long_history_prefix(player_state, sys_prompt + prompt)
         prompt = prepend_history_prefix(history_prefix, prompt)
 
@@ -2184,7 +2190,7 @@ class StoryGenerator:
                         character_settings=character_settings or {},
                         language=language,
                         original_prompt=review_prompt,
-                        daily_context=daily_review_context(player_state, language) if daily_mode else "",
+                        daily_context=daily_context,
                         revision_source=revision_source,
                         require_edit_confirmation=local_edit,
                         sys_prompt=sys_prompt,
