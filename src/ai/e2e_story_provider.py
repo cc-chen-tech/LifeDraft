@@ -43,6 +43,15 @@ _E2E_CONTINUATION_ZH = (
     "主角重新读了一遍纪要，确认没有把推测当作事实，也为第二天可能出现的追问准备了依据。"
 )
 
+_FERRY_CHOICE_ZH = (
+    "我把票根按日期排开，找到父亲失踪那一天的存根。周叔伸手要替我扶住箱子，"
+    "却把指尖压在最后一张票上。我请他松手，木板下面又响了一声。\n\n"
+    "“底板是活的？”我问。周叔没答话，把一枚五分硬币放在我手心里。"
+    "硬币的边沿卡进螺丝的槽口，我拧了半圈，底板就翘了起来。\n\n"
+    "底下压着另一张船票。两张票的号码相同，日期却差了七年。我把票举到灯下，"
+    "对着光慢慢挪动它们。周叔关了灯，又拉开窗帘。河心一盏小灯正朝岸边移来。"
+)
+
 _E2E_CONTINUATION_EN = (
     "The protagonist did not turn the risk into a conclusion immediately. "
     "The meeting notes, interview transcript, and product logs were checked "
@@ -212,6 +221,53 @@ def deterministic_e2e_story_origin(
     }
 
 
+def _ferry_fixture(user_prompt: str) -> Optional[str]:
+    """Match only the three chapters of the original PDF used by Playwright."""
+    data = json.loads(user_prompt)
+    sections = data.get("sections")
+    if sections:
+        if ([row["title"] for row in sections] != ["第一章 最后一班", "第二章 缺角", "第三章 失物"]
+                or not sections[-1]["text"].endswith("明早八点要是有人来收钥匙，")):
+            return None
+        return json.dumps({
+            "notes": [{"id": row["id"], "summary": row["title"], "end": row["text"][-14:]} for row in sections],
+            "profile": {
+                "player_name": "阿禾", "life_vision": "追查父亲的下落", "perspective": "first",
+                "gender": "女", "occupation": "售票员", "appearance": "灰蓝外套", "family": "父亲失踪",
+                "story_origin": {"start_date": "2004-06-19", "starting_age": 26, "era_description": "小镇",
+                                 "life_stage_description": "成年", "world_context": "渡口即将拆除"},
+                "world": {"world_description": "回水渡的最后一夜", "technology_level": "纸票", "economy": "客运",
+                          "social_system": "轮班"},
+                "traits": {"traits_description": "售票仔细", "personality": "念旧", "abilities": "认票",
+                           "strengths": "细致", "weaknesses": "迟疑", "interests": "旧物"},
+                "people": [{"name": "周叔", "role": "交接人", "relationship": "同事", "personality": "周到",
+                            "background": "提醒交接", "appearance": "黑胶鞋", "family": False}],
+                "places": [{"name": "回水渡", "description": "河岸边的老渡口"}], "items": [],
+                "memory": "父亲失踪七年", "threads": "船票上的名字", "scene": "周叔在闸外", "style": "细腻",
+            },
+        }, ensure_ascii=False)
+    if data.get("profile", {}).get("player_name") != "阿禾" or "收钥匙，" not in data.get("carry", ""):
+        return None
+    return json.dumps({
+        "text": "先看他鞋尖上的补丁。”我蹲下身，闸外的人却把脚往后缩了缩。\n\n木箱里传来一声轻响。"
+                "我把手电换到左手，腾出右手去摸钉头，摸到的却是一块还带着热气的橘子皮。"
+                "周叔说他装箱时，里头只有票根和一件旧雨衣。我用指甲挑开糨糊，发现封条底下还有一层。"
+                "两层封条上，写的都是今晚的日期。",
+        "options": [{"text": "先检查箱底的票根", "likely_choice": True, "knowledge": 1},
+                    {"text": "隔着铁门让周叔再走近些", "likely_choice": False, "energy": -1}],
+    }, ensure_ascii=False)
+
+
+def _ferry_day_two(budget: NarrativeBudget) -> str:
+    first = (
+        "我把票根按日期排开。周叔拿来一盏旧台灯，照着木箱的底板。台灯的底座还压着一张船票，"
+        "纸边缺了一角，正对着木板上一个浅浅的凹痕。我抬头看他，他却把灯往旁边挪了挪。"
+        "第二道刻痕显出来了，正好嵌在第一道的缺口里。我把手里的半张票对上去，两个号码拼在一起，"
+        "竟是父亲离家那天的日期。"
+    )
+    return _daily_story_zh(budget).replace(_DAILY_PARAGRAPHS_ZH[0], first, 1)
+
+
 def deterministic_e2e_response(
     system_prompt: str,
     *,
@@ -221,6 +277,16 @@ def deterministic_e2e_response(
     """Return a contract-valid response only in E2E narrative mode."""
     if os.getenv("E2E_DETERMINISTIC_STORY") != "1":
         return None
+    if system_prompt.startswith("你在处理一部小说。"):
+        return _ferry_fixture(user_prompt)
+    if (system_prompt.startswith(STORY_CONTINUATION_ZH.replace("第三人称", "第一人称"))
+            and "第三人称" not in user_prompt
+            and all(t in user_prompt for t in ("沿用原故事的第一人称", "先检查箱底的票根", "明早八点"))):
+        return _FERRY_CHOICE_ZH
+    if (narrative_budget is not None and "旁白使用第一人称" in system_prompt
+            and "第三人称" not in user_prompt and "第三人称" not in system_prompt
+            and all(token in user_prompt for token in ("沿用原故事的第一人称", "父亲失踪七年", "先检查箱底的票根"))):
+        return _ferry_day_two(narrative_budget)
     if system_prompt == CONSISTENCY_VALIDATOR_ZH and narrative_budget is not None:
         # Fixture for the optional model judge only, never a validator bypass.
         # Unknown/modified prose must not receive a blanket successful verdict;
@@ -234,11 +300,11 @@ def deterministic_e2e_response(
         if (
             story_separator
             and constraints_separator
-            and any(
+            and (candidate.strip() == _FERRY_CHOICE_ZH or any(
                 candidate.strip()
                 == _daily_story_zh(narrative_budget, followup=followup)
                 for followup in (False, True)
-            )
+            ) or candidate.strip() == _ferry_day_two(narrative_budget))
         ):
             return json.dumps({"issues": [], "should_retry": False})
         return None

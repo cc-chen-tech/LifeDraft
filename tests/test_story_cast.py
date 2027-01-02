@@ -146,6 +146,27 @@ def story(db_session, sample_user, monkeypatch):
     return db, uid, gid, service, provider, request
 
 
+def test_imported_chapter_uses_original_cast_before_the_first_playable_day(story):
+    from src.database.models import GameState
+    from src.services.story_cast import prepare
+    from src.services.story_import.archive import ARCHIVE_WEEK
+
+    db, uid, gid, *_ = story
+    game = db.get(Game, gid)
+    game.initial_state = {**STATE, "prior_narrative": {"memory": "他还没离开故乡。"}}
+    later = {**game.initial_state, "characters": {"未来同事": {"age": 42}}}
+    db.add(GameState(game_id=gid, week=11, age=26, state_json=later))
+    db.commit()
+    context = dict(game_id=gid, week=ARCHIVE_WEEK, round_number=0, day_index=None,
+                   stage="history", source_type="history_round")
+    prepare(db, uid, context, ["林远说：“还来得及。”未来同事说：“没有。”"], NARRATOR, revision=1)
+    actors = db.get(StoryCast, gid).actors
+    identities = [actor["identity"] for actor in actors.values() if "identity" in actor]
+    assert identities and all(item["years"] == 0 and item["since"] < 0 for item in identities)
+    assert any(item["person"]["age"] == 26 for item in identities)
+    assert "未来同事" not in str(identities)
+
+
 def test_worker_renders_by_speaker_and_reuses_only_matching_clips(story):
     db, uid, gid, service, provider, request = story
 

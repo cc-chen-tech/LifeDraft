@@ -35,6 +35,7 @@ from src.ai.budgets import (
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
+from src.game.prior_narrative import narrative_person, perspective_of, prior_context as backstory
 from src.game.profile_name import looks_like_generated_session_name
 from src.game.relationship_authority import (
     build_required_cast_constraints, companion_context, extract_required_key_people,
@@ -479,6 +480,7 @@ def get_custom_choice_result_prompt(
             else ""
         )
 
+    voice = perspective_of(current_state)
     if language == "zh":
         localized_length = length_requirement or resolve_prompt_length_requirement(
             NarrativeKind.CONTINUATION, "expert", language
@@ -486,7 +488,7 @@ def get_custom_choice_result_prompt(
         return f"""你是一个人生模拟游戏的叙事引擎。玩家选择了一个自定义的行动，你需要：
 1. 根据当前情境和玩家的选择，生成合理的故事续写（{localized_length}）
 2. 生成合理的属性变化（必须符合逻辑）
-3. 采用第三人称叙述，对话和信件原文的每一段都用成对的“…”标明，即使中间穿插了人物的反应。
+3. 采用{narrative_person(voice, language)}叙述，对话和信件原文的每一段都用成对的“…”标明，即使中间穿插了人物的反应。
 
 角色设定：{json.dumps(character_settings or {}, ensure_ascii=False)}
 当前状态：精力={current_state.get('energy', 50)}, 情绪={current_state.get('mood', 50)}, 学识={current_state.get('knowledge', 50)}
@@ -512,10 +514,11 @@ def get_custom_choice_result_prompt(
         localized_length = length_requirement or resolve_prompt_length_requirement(
             NarrativeKind.CONTINUATION, "expert", language
         )
+        direction = "Narrate in third person" if voice == "third" else f"Use {voice}-person narration"
         return f"""You are a narrative engine for a life simulation game. The player chose a custom action. You need to:
 1. Generate a reasonable story continuation ({localized_length}) based on the situation and choice
 2. Generate reasonable attribute changes (must be logical)
-3. Narrate in third person. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics.
+3. {direction}. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics.
 
 Character settings: {json.dumps(character_settings or {}, ensure_ascii=False)}
 Current state: Energy={current_state.get('energy', 50)}, Mood={current_state.get('mood', 50)}, Knowledge={current_state.get('knowledge', 50)}
@@ -1176,6 +1179,10 @@ def get_result_generation_prompt(
     # Build character context
     current_facts = build_current_story_facts(player_state or {}, language)
     char_context = f"\n{current_facts}" if current_facts else ""
+    voice = perspective_of(player_state or {})
+    background = backstory((player_state or {}).get("prior_narrative"), 1, language)
+    if background:
+        char_context += "\n" + background
     protagonist = resolve_protagonist_name(player_state or {}, character_settings, None)
     if protagonist:
         char_context += (
@@ -1258,6 +1265,10 @@ def get_result_generation_prompt(
             if get_feature("unified_narrative_budgets")
             else _LEGACY_CONTINUATION_PARAGRAPH_ZH
         )
+        direction = (
+            '必须保持第三人称叙事，使用主角姓名或"他/她"，严禁使用叙述性"你"指代主角。'
+            if voice == "third" else f"必须保持{narrative_person(voice, language)}叙事。"
+        )
         return f"""你是一个沉浸式叙事小说作家。现在请续写以下故事，展示玩家做出选择后发生了什么。
 
 ## 角色信息{char_context}
@@ -1275,7 +1286,7 @@ def get_result_generation_prompt(
 1. 续写选择后立即发生的事情。{localized_length}
 2. 包含具体的场景描写、人物反应和丰富的对话（至少3-5轮自然对话）
 3. 展现这个选择带来的即时后果和情感变化
-4. 必须保持第三人称叙事，使用主角姓名或"他/她"，严禁使用叙述性"你"指代主角。引号中的对白、书信和内心独白保留人物自己的口吻
+4. {direction}引号中的对白、书信和内心独白保留人物自己的口吻
 5. 语言生动流畅，有细节感，对话要体现人物性格
 6. 正确使用标点符号：对话必须用""包裹，句末使用句号/问号/感叹号，句内用逗号合理断句。禁止出现没有标点的大段连续文字
 7. 严禁跳脱叙事：不得提及"游戏""模拟""系统""属性值"等元信息，不得出现作者旁白
@@ -1292,6 +1303,10 @@ def get_result_generation_prompt(
             "Use coherent scene-based paragraphs; avoid fragments and oversized unbroken blocks"
             if get_feature("unified_narrative_budgets")
             else _LEGACY_CONTINUATION_PARAGRAPH_EN
+        )
+        direction = (
+            'Maintain third-person narration using the protagonist\'s name or pronouns. Do not address the protagonist as "you" outside quoted dialogue, letters and inner thoughts.'
+            if voice == "third" else f"Maintain the original {voice}-person narration."
         )
         return f"""You are an immersive narrative writer. Continue the following story, showing what happens after the player's choice.
 
@@ -1310,7 +1325,7 @@ def get_result_generation_prompt(
 1. Continue from the player's choice. {localized_length}
 2. Include specific scene descriptions, character reactions, and rich dialogue (at least 3-5 natural exchanges)
 3. Show immediate consequences and emotional changes from this choice
-4. Maintain third-person narration using the protagonist's name or pronouns. Do not address the protagonist as "you" outside quoted dialogue, letters and inner thoughts.
+4. {direction}
 5. Vivid and fluid language with good details, dialogue should reflect character personality
 6. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics. End every sentence with a period, question mark or exclamation mark. Use commas for clause breaks.
 7. NO FOURTH-WALL BREAKING: never mention 'game', 'simulation', 'system', 'stats', etc. No author asides
@@ -1347,6 +1362,7 @@ def build_daily_story_mode_constraint(
         prior = yesterday if len(yesterday) == 1 else []
         follow_through = writing_choice_outcome(player_state, settled)
         missing_action = not follow_through
+    perspective = perspective_of(player_state)
     prior_context = ""
     continued = False
     if day_index == 0:
@@ -1363,9 +1379,9 @@ def build_daily_story_mode_constraint(
             action = sanitize_user_choice(history[0]["choice"])
             if action:
                 prior_context = (
-                    f"今天要写出的行动：{action}。用第三人称写出过程，结果尚未确定。"
+                    f"今天要写出的行动：{action}。用{narrative_person(perspective, language)}写出过程，结果尚未确定。"
                     if language == "zh" else
-                    f"Action to show today: {action}. Use third person and leave the outcome open."
+                    f"Action to show today: {action}. Use {perspective} person and leave the outcome open."
                 )
     elif prior and isinstance(prior[0], dict):
         story = str(prior[0].get("event_description") or "").strip()
@@ -1432,6 +1448,9 @@ def build_daily_story_mode_constraint(
 
         life_vision = sanitize_persisted_life_vision(life_vision)
 
+    background = backstory(player_state.get("prior_narrative"), day_index, language)
+    if background:
+        prior_context = background + "\n" + prior_context
     if language == "zh":
         first_day = ""
         narration = "用第三人称写出选择带来的影响。" if continued else "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
@@ -1493,6 +1512,10 @@ def build_daily_story_mode_constraint(
                         "线索到手后要用它办事。别再以多查一处、又约一次或坐等消息代替结果。"
                         "不要用反复收放物件、复述刚才的对话凑字，也不要替玩家拍板下一次取舍。"
                     )
+        if background:
+            first_day = ""
+            person = narrative_person(perspective, language)
+            narration = narration.replace("第三人称", person).replace("，勿将选项里的“我”照搬进旁白", "")
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
@@ -1540,6 +1563,9 @@ def build_daily_story_mode_constraint(
             "Leave a new decision made possible by today's outcome that still matters tomorrow. "
             "Do not write tomorrow or repeat a decision."
         )
+    if background:
+        first_day_en = ""
+        narration = narration.replace("third", perspective)
     today = f"{date} (day {day_number})" if date else f"day {day_number}"
     return f"""
 
@@ -2039,7 +2065,11 @@ def get_story_only_prompt(
         narrative_enhancements_en = "\n".join(_enhancement_parts_en)
 
     # ★ 构建公共叙事约束（根据质量级别）
-    common_constraints = _build_common_story_constraints(language, quality_level)
+    common_constraints = _build_common_story_constraints(
+        language, quality_level, perspective=perspective_of(player_state)
+    )
+    if not daily_mode and player_state.get("prior_narrative"):
+        common_constraints += "\n" + backstory(player_state["prior_narrative"], 1, language)
     length_requirement = resolve_prompt_length_requirement(
         NarrativeKind.ROUND, quality_level, language, daily=daily_mode, daily_state=player_state
     )
@@ -2390,7 +2420,11 @@ def get_round_event_prompt(
 
     # ★ 构建公共叙事约束（根据质量级别）
     follow_through = daily_mode and writing_choice_outcome(player_state)
-    common_constraints = _build_common_story_constraints(language, quality_level, follow_through=follow_through)
+    common_constraints = _build_common_story_constraints(
+        language, quality_level, follow_through=follow_through, perspective=perspective_of(player_state)
+    )
+    if not daily_mode and player_state.get("prior_narrative"):
+        common_constraints += "\n" + backstory(player_state["prior_narrative"], 1, language)
     pacing_guard = _build_round_pacing_guard(language)
     direction = ""
     if follow_through and listening_references:

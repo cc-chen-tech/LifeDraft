@@ -145,6 +145,7 @@ export default function PlayPage() {
     showHistory,
     setShowHistory,
     roundHistory,
+    historyStatus,
     historyRoundIndex,
     isViewingHistory,
     displayText,  // ★ 实际显示的文本（历史模式下显示历史，否则显示当前）
@@ -1121,6 +1122,7 @@ export default function PlayPage() {
           restorePanelOpener(historyReturnFocusRef);
         }}
         roundHistory={roundHistory}
+        historyStatus={historyStatus}
         selectedIndex={historyRoundIndex}
         onSelect={(index) => {
           storyAudio.prepare();

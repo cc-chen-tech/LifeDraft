@@ -3,10 +3,11 @@
  * Tests for history viewing functionality
  */
 
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
+import { api } from '@/lib/api';
 import { jsonResponse } from '@/__tests__/helpers/fetch';
 import { useGameStore } from '@/stores/useGameStore';
-import { useHistoryViewer } from '@/hooks/game/useHistoryViewer';
+import { useHistoryViewer, historyReadingContext } from '@/hooks/game/useHistoryViewer';
 
 describe('useHistoryViewer', () => {
   const mockSetOptions = jest.fn();
@@ -29,6 +30,29 @@ describe('useHistoryViewer', () => {
   });
 
   describe('initial state', () => {
+    it("prepends archived prose, gives it stable reading identity and restores ordinary choices", async () => {
+      const chapter = {week: 1000000, round: 0, title: "第一章 最后一班", event_description: "我走到闸口。", summary: "夜班"};
+      const fetch = jest.spyOn(api.games, "priorChapters").mockResolvedValue([chapter]);
+      const playerState = { timeline_version: 2, prior_narrative: {memory: "夜班"}, day_history: [
+        {day_index: 0, story_date: "2004-06-19", event_description: "那张票不见了。"},
+      ]};
+      const { result, rerender } = renderHook(({gameId}) =>
+        useHistoryViewer({ ...defaultParams, gameId, playerState }), {initialProps: {gameId: 1}});
+      await waitFor(() => expect(result.current.roundHistory).toHaveLength(2));
+      expect(result.current.roundHistory[1].day_index).toBe(0);
+      await act(async () => result.current.handleSelectHistoryRound(0));
+      expect(result.current.displayText).toBe(chapter.event_description);
+      const context = historyReadingContext(1, result.current.currentHistoryRound!, result.current.displayText);
+      expect(context).toMatchObject({source_type:"history_round", text: chapter.event_description, week:1000000});
+      expect(context.day_index).toBeNull();
+      act(() => result.current.handleBackToCurrent());
+      expect(result.current.displayText).toBe("Current story");
+      fetch.mockResolvedValue([]);
+      rerender({gameId: 2});
+      expect(result.current.roundHistory).toHaveLength(1);
+      await act(async () => undefined);
+      fetch.mockRestore();
+    });
     it('initializes with showHistory false', () => {
       const { result } = renderHook(() => useHistoryViewer(defaultParams));
 

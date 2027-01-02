@@ -122,6 +122,10 @@ test.describe('protected real-provider release smoke evidence', () => {
           details: expect.objectContaining({ delivery_mode: 'model', option_source: 'model', persisted: true }),
         }),
         expect.objectContaining({ name: 'story_origin_generation', outcome: 'passed' }),
+        expect.objectContaining({
+          name: 'story_import_continuation', outcome: 'passed',
+          details: expect.objectContaining({ chapters: 2, continuity_matched: true }),
+        }),
         expect.objectContaining({ name: 'image_generation_persistence_and_resource', outcome: 'passed' }),
         expect.objectContaining({ name: 'tts_generation_persistence_and_playability', outcome: 'passed' }),
         expect.objectContaining({ name: 'daily_world_projection_persistence', outcome: 'passed' }),

@@ -391,6 +391,50 @@ def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> D
     return {"provider_calls": 1, "constraints_matched": True}
 
 
+def _run_story_import_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:
+    """Original two-chapter fixture only. No production manuscript or membership is used."""
+    from src.game.daily_generation_intent import is_complete_daily_event
+    from src.observability.request_context import RequestContext, request_context
+    from src.services.story_import.narrative import analyze, write_opening
+    from src.services.story_import.source import Chapter
+
+    start = len(collector.events)
+    context = RequestContext(
+        request_id=f"{FIXTURE_PREFIX}-{uuid.uuid4().hex}",
+        operation_id=f"{FIXTURE_PREFIX}:story-import",
+        feature="release_model_smoke",
+    )
+    carry = "周叔说：“明天有人来收钥匙，"
+    chapters = [
+        Chapter("第一章 渡口", "我叫阿禾，今年二十六岁，是回水渡的售票员。父亲失踪那年，我在账本里夹了一张缺了角的船票。"),
+        Chapter("第二章 末班", "今晚是我值的最后一个夜班。我翻到那一页，票角竟然完好无损。铁闸外，接班的周叔敲了三下。\n\n" + carry),
+    ]
+    with request_context(context):
+        draft = analyze(chapters, client=generator.ai_client, pdf=True)
+        saved = write_opening(draft, client=generator.ai_client)
+    calls = [
+        e for e in collector.events[start:]
+        if e.get("phase") == "provider" and e.get("operation_id") == context.operation_id
+    ]
+    if len(calls) < 2 or any(
+        e.get("outcome") != "success" or e.get("finish_reason") != "stop" for e in calls
+    ):
+        raise RuntimeError("import_provider_delivery_invalid")
+    event = saved["current_event_data"]
+    if (
+        saved["player_name"] != "阿禾" or saved["age"] != 26
+        or "周叔" not in saved["characters"] or "回水渡" not in saved["landmarks"]
+        or saved["prior_narrative"]["perspective"] != "first"
+        or not is_complete_daily_event(event) or not event["event_description"].startswith(carry)
+        or event["event_description"].count(carry) != 1
+        or sum(bool(o["likely_choice"]) for o in event["options"]) != 1
+    ):
+        raise ValueError("import_continuity_mismatch")
+    return {"provider_calls": len(calls), "chapters": len(draft["chapters"]),
+            "opening_chars": len(event["event_description"]), "options": len(event["options"]),
+            "continuity_matched": True}
+
+
 def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optional[str]) -> Dict[str, Any]:
     """Exercise the real daily generator and durable save/reload used by play."""
     from src.ai.provider_attempts import ProviderAttempts
@@ -873,6 +917,7 @@ def run(
     _check(checks, "text_generation_and_constraints", "openai-compatible", generator.ai_client.model, lambda: _run_text_checks(generator))
     _check(checks, "daily_opening_delivery", "openai-compatible", generator.ai_client.model, lambda: _run_daily_opening_check(generator, artifact_dir, base_url))
     _check(checks, "story_origin_generation", "openai-compatible", generator.ai_client.model, lambda: _run_story_origin_check(generator, collector))
+    _check(checks, "story_import_continuation", "openai-compatible", generator.ai_client.model, lambda: _run_story_import_check(generator, collector))
     _check(checks, "image_generation_persistence_and_resource", "minimax", image_generator.model, lambda: _run_image_check(image_generator, artifact_dir / "images", base_url))
     _check(checks, "tts_generation_persistence_and_playability", "minimax", tts_provider.model, lambda: _run_tts_check(tts_provider, base_url, collector))
     _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator, collector))

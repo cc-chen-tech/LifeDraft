@@ -1,12 +1,14 @@
 "use client";
 
 import { useState, useCallback, useEffect, useMemo } from "react";
+import { api, type PriorChapter } from "@/lib/api";
 import type { EventOption, ReadingContext } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { SceneImageInfo } from "@/components/game/RoundHistoryDrawer";
 import type { GenerateHistorySceneImage, RoundSceneImage } from "@/stores/useGameStore";
 
 interface RoundHistoryItem {
+  title?: string;
   week: number;
   round: number;
   summary?: string;
@@ -79,7 +81,7 @@ export function historyReadingContext(gameId: number, round: RoundHistoryItem, t
     round_number: round.round,
     stage: "history",
     attempt_id: `history-${round.day_index ?? `${round.week}-${round.round}`}`,
-    day_index: round.day_index ?? round.week * 3 + round.round,
+    day_index: round.title ? null : round.day_index ?? round.week * 3 + round.round,
     story_date: round.story_date ?? round.date_info?.date_string ?? null,
     text_hash: "pending-client-hash",
     text,
@@ -131,8 +133,27 @@ export function useHistoryViewer({
     chapter: RoundHistoryItem;
   } | null>(null);
 
-  // Get round history from player state
-  const roundHistory = useMemo<RoundHistoryItem[]>(
+  const archiveId = playerState?.prior_narrative ? gameId : null;
+  const [archive, setArchive] = useState<{ id: number; chapters: PriorChapter[] | null } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!archiveId) return;
+    const controller = new AbortController();
+    api.games.priorChapters(archiveId, controller.signal).then(chapters => {
+      if (!controller.signal.aborted) setArchive({id: archiveId, chapters});
+    }).catch(() => {
+      if (!controller.signal.aborted) setArchive({id: archiveId, chapters: null});
+    });
+    return () => controller.abort();
+  }, [archiveId, attempt]);
+  const prior = archiveId && archive?.id === archiveId ? archive.chapters : undefined;
+  const historyStatus = archiveId && !prior ? {
+    failed: prior === null,
+    retry: () => { setArchive(null); setAttempt(count => count + 1); },
+  } : undefined;
+
+  // Archive positions never advance or overwrite the actual game calendar.
+  const played = useMemo<RoundHistoryItem[]>(
     () => {
       const daily = playerState?.day_history;
       const timeline = playerState?.timeline as { version?: number } | null | undefined;
@@ -170,6 +191,7 @@ export function useHistoryViewer({
     [playerState]
   );
 
+  const roundHistory = useMemo<RoundHistoryItem[]>(() => prior?.length ? [...prior, ...played] : played, [prior, played]);
   const selected = selection && roundHistory[selection.index];
   const active = selection && selection.gameId === gameId && selection.branch === branch &&
     selected && sameChapter(selection.chapter, selected) ? selected : null;
@@ -313,6 +335,7 @@ export function useHistoryViewer({
     showHistory,
     setShowHistory,
     roundHistory,
+    historyStatus,
     historyRoundIndex,
     isViewingHistory,
     historyDisplayText,  // ★ 暴露给外部使用

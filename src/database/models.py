@@ -177,6 +177,8 @@ class Game(Base):
         "Ending", back_populates="game", cascade="all, delete-orphan", uselist=False
     )
     collection_image_jobs = relationship("CollectionImageJob", cascade="all, delete-orphan")
+    story_archive = relationship("StoryArchive", uselist=False, cascade="all, delete-orphan")
+    import_receipt = relationship("StoryImportJob", uselist=False, cascade="all, delete-orphan")
     images = relationship("Image", back_populates="game", cascade="all, delete-orphan")
     scene_images = relationship(
         "SceneImage", back_populates="game", cascade="all, delete-orphan"
@@ -196,6 +198,38 @@ class Game(Base):
     __table_args__ = (
         Index("ix_games_user_ending_updated", "user_id", "ending_type", "updated_at"),
     )
+
+
+class StoryImportJob(Base):
+    """Private staging area. Only the idempotency receipt survives publication."""
+
+    __tablename__ = "story_import_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), index=True)
+    active_user: Mapped[Optional[int]] = mapped_column(Integer, unique=True)
+    request_digest: Mapped[str] = mapped_column(String(64))
+    pdf: Mapped[bool] = mapped_column(Boolean)
+    source: Mapped[Optional[bytes]] = mapped_column(LargeBinary, deferred=True)
+    checkpoint: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON(none_as_null=True), deferred=True)
+    status: Mapped[str] = mapped_column(String(20))
+    message: Mapped[str] = mapped_column(Text, default="")
+    retryable: Mapped[bool] = mapped_column(Boolean, default=False)
+    lease: Mapped[Optional[str]] = mapped_column(String(32))
+    game_id: Mapped[Optional[int]] = mapped_column(ForeignKey("games.game_id", ondelete="CASCADE"), unique=True)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class StoryArchive(Base):
+    """One private, read-only copy per game, never a player decision or a day."""
+
+    __tablename__ = "story_archives"
+
+    game_id: Mapped[int] = mapped_column(ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
+    chapters: Mapped[list[dict[str, str]]] = mapped_column(JSON, deferred=True)
+    carry: Mapped[str] = mapped_column(Text, default="")
+    artwork: Mapped[list[dict[str, str]]] = mapped_column(JSON)
 
 
 class LifeSummaryMemo(Base):

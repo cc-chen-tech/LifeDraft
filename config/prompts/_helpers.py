@@ -1699,12 +1699,13 @@ def _ending_guidance(language: str, follow_through: bool) -> str:
 
 def _build_common_story_constraints(
     language: str, quality_level: str = "expert", *, follow_through: bool = False,
+    perspective: str = "third",
 ) -> str:
     """
     构建故事生成的公共约束，所有故事生成提示词都应包含。
 
     包含：
-    1. 第三人称叙事要求
+    1. 故事的人称要求
     2. 禁止跳脱叙事（第四面墙）
     3. 禁止编造过往事件
     4. 故事结尾决策点要求
@@ -1716,13 +1717,25 @@ def _build_common_story_constraints(
     Returns:
         公共约束字符串
     """
+    from src.game.prior_narrative import narrative_person
+
+    person = narrative_person(perspective, language)
+    if language == "zh":
+        narration = f"必须使用{person}叙事"
+        if perspective == "third":
+            narration += '（"他/她"而非"我/你"）'
+    else:
+        narration = f"MUST use {person} narration"
+        if perspective == "third":
+            narration += ' ("he/she" not "I/you")'
+
     level = quality_level.lower() if quality_level else "expert"
 
     if language == "zh":
         if level == "fast":
             return f"""
 【核心叙事约束 - 快速模式】
-1. {CONSTRAINT_MUST} **人称要求**：必须使用第三人称叙事（"他/她"而非"我/你"）
+1. {CONSTRAINT_MUST} **人称要求**：{narration}
 2. {CONSTRAINT_MUST} **禁止跳脱叙事**：禁止提及"游戏""系统""属性值"等元信息
 3. {CONSTRAINT_SHOULD} **故事结尾要求**：建议以可回应的具体局面收尾，无需固定的选择关键词
 4. {CONSTRAINT_MUST} **正确使用标点**：对话必须用""包裹，句末使用句号/问号/感叹号，句内用逗号/顿号合理断句。禁止出现没有标点的大段连续文字
@@ -1730,7 +1743,7 @@ def _build_common_story_constraints(
         if level == "master":
             return f"""
 【核心叙事约束 - 大师级严格标准】
-1. {CONSTRAINT_MUST} **人称要求**：必须使用第三人称叙事（"他/她"而非"我/你"），保持全文人称绝对统一，严禁任何视角滑移
+1. {CONSTRAINT_MUST} **人称要求**：{narration}，保持全文人称绝对统一，严禁任何视角滑移
 2. {CONSTRAINT_MUST} **禁止跳脱叙事**：故事中绝对不能出现任何打破第四面墙的内容，包括但不限于：
    - 提及"游戏""模拟""系统""属性值""精力值""情绪值"等元信息
    - 出现作者旁白、对读者说话、解释创作意图
@@ -1754,7 +1767,7 @@ def _build_common_story_constraints(
         # expert (default)
         return f"""
 【核心叙事约束 - 必须严格遵守】
-1. {CONSTRAINT_MUST} **人称要求**：必须使用第三人称叙事（"他/她"而非"我/你"），保持全文人称统一
+1. {CONSTRAINT_MUST} **人称要求**：{narration}，保持全文人称统一
 2. {CONSTRAINT_MUST} **禁止跳脱叙事**：故事中绝对不能出现任何打破第四面墙的内容，包括但不限于：
    - 提及"游戏""模拟""系统""属性值""精力值""情绪值"等元信息
    - 出现作者旁白、对读者说话、解释创作意图
@@ -1774,7 +1787,7 @@ def _build_common_story_constraints(
         if level == "fast":
             return f"""
 [Core Narrative Constraints - Fast Mode]
-1. {CONSTRAINT_MUST} **Perspective**: MUST use third-person narration ("he/she" not "I/you")
+1. {CONSTRAINT_MUST} **Perspective**: {narration}
 2. {CONSTRAINT_MUST} **NO FOURTH-WALL BREAKING**: Never mention 'game', 'system', 'stats', etc.
 3. {CONSTRAINT_SHOULD} **STORY ENDING REQUIREMENT**: Prefer an actionable ending without requiring fixed decision keywords
 4. {CONSTRAINT_MUST} **Proper Punctuation**: Dialogue MUST be in quotation marks. Every sentence MUST end with a period, question mark, or exclamation. Use commas and semicolons for clause breaks. No run-on paragraphs without punctuation
@@ -1782,7 +1795,7 @@ def _build_common_story_constraints(
         if level == "master":
             return f"""
 [Core Narrative Constraints - Master Strict Standard]
-1. {CONSTRAINT_MUST} **Perspective**: MUST use third-person narration ("he/she" not "I/you"), maintain absolutely consistent perspective throughout, no perspective drift allowed
+1. {CONSTRAINT_MUST} **Perspective**: {narration}, maintain absolutely consistent perspective throughout, no perspective drift allowed
 2. {CONSTRAINT_MUST} **NO FOURTH-WALL BREAKING**: The story must NEVER contain:
    - References to 'game', 'simulation', 'system', 'stats', 'energy points', 'mood value', or any meta-information
    - Author asides, addressing the reader, explaining creative intent
@@ -1806,7 +1819,7 @@ def _build_common_story_constraints(
         # expert (default)
         return f"""
 [Core Narrative Constraints - MUST STRICTLY FOLLOW]
-1. {CONSTRAINT_MUST} **Perspective**: MUST use third-person narration ("he/she" not "I/you"), maintain consistent perspective throughout
+1. {CONSTRAINT_MUST} **Perspective**: {narration}, maintain consistent perspective throughout
 2. {CONSTRAINT_MUST} **NO FOURTH-WALL BREAKING**: The story must NEVER contain:
    - References to 'game', 'simulation', 'system', 'stats', 'energy points', 'mood value', or any meta-information
    - Author asides, addressing the reader, explaining creative intent

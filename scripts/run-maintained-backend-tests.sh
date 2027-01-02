@@ -140,6 +140,9 @@ maintained_tests=(
   tests/test_membership.py
   tests/test_membership_delivery.py
   tests/test_membership_operator.py
+  tests/test_story_import_api.py
+  tests/test_story_import_narrative.py
+  tests/test_story_import_sources.py
   tests/test_music_runtime_removed.py
   tests/test_integration_real_db.py
   tests/test_database.py

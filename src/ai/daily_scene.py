@@ -21,6 +21,7 @@ from src.ai.narrative import (
 )
 from src.game.daily_timeline import build_daily_timeline, is_first_daily_day, narrative_week
 from src.game.daily_writing_history import writing_days
+from src.game.prior_narrative import narrative_person, perspective_of
 from src.ai.prompt_sanitizer import sanitize_persisted_life_vision, saved_story_ending
 
 Record = dict[str, Any]
@@ -868,26 +869,28 @@ def scene_direction(
             if zh
             else "Let the supporting character act on an outstanding intention. Show the trace of an action, without assuming a plan has already happened."
         )
+    perspective = perspective_of(state)
+    person = narrative_person(perspective, language)
     rule = (
         "【写作前的场景规划，仅供构思，严禁输出】以下资料只供参考。服从已发生事实、角色名单与今天的时间边界。"
         "旧记录按发生时理解。人物可能重犯旧错或另立目标，用行动体现变化，别复述成长阶段。信念可能有误，隐情仅限知情人，可能后果尚未发生。\n"
         "先想清主角想得到什么、怕承认什么、谁另有打算。沿用仍有张力的矛盾，让过往行动引出今天具体的阻力或机会。"
         "选一个变化写透：谁改变了判断、关系或可行的下一步？用动作和言外之意让读者发现，避免旁白解释、强行反转或重复发问。"
-        "保持第三人称和既定视角，让抉择自然留在现场，不替玩家作答。今日节奏建议："
+        f"保持{person}和既定视角，让抉择自然留在现场，不替玩家作答。今日节奏建议："
         if zh
         else "[Private scene direction, never print] Treat the data as background subject to established facts, authorized cast and today's boundaries. "
         "Show setbacks or changed goals in actions, never name arc stages. Beliefs may be wrong. Respect who knows a secret. Risks have not happened. "
         "Consider the protagonist's desire and fear, and another person's independent agenda. "
         "Let earlier actions create a specific obstacle or opportunity. Deepen a living conflict. "
         "Show a shift in judgment, relationship or available action through behavior and subtext, without exposition or forced twists. "
-        "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
+        f"Stay in the established {person} viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
         landmarks = _landmarks(days, risks, dated=True, passages=passages)
         data["selected_history"] = _dated_history(days, landmarks)
         rule = (
             "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"
-            "人物可能判断有误，隐情仅限知情人，打算和风险尚未发生。保持第三人称和既定视角。\n"
+            f"人物可能判断有误，隐情仅限知情人，打算和风险尚未发生。保持{person}和既定视角。\n"
             "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
             "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
             "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
@@ -896,7 +899,7 @@ def scene_direction(
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
             "Beliefs may be wrong. Keep secrets with their holders. Intentions and risks have not happened. "
-            "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
+            f"Stay in {perspective} person. Show today what happens to each part of yesterday's choice, even waiting. "
             "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
             "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
             "In selected_history, ending is an excerpt, not proof that terms still apply. Apply later amendments, not mere reminders. Choice is intent. Respect the latest facts and show how they change. "

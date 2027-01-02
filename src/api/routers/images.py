@@ -194,6 +194,8 @@ class _SceneReadView:
         state = session.game_loop.player_state if session else None
         # Only read existing fields. Never restore a loop or serialize its entire history.
         self.active = vars(state).copy() if state is not None else None
+        if self.active is not None and self.active.get("prior_narrative"):
+            self.active["_scene_archive"] = self.saved.get("_scene_archive")
         self.active_history = scene_history(self.active) if self.active is not None else {}
         self.pending = pending_weekly_scene(self.saved)
         self.active_pending = pending_weekly_scene(self.active or {})

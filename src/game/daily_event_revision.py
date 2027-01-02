@@ -186,7 +186,7 @@ def rewrite_daily_event_atomically(
             segment_to_replace=edit.target,
             user_instruction=user_instruction,
             character_settings=deepcopy(state.character_settings),
-            story_context=_daily_story_context(state),
+            story_context=_daily_story_context(state, language),
             player_state=state.to_dict(),
             language=language,
         )
@@ -205,10 +205,17 @@ def rewrite_daily_event_atomically(
         return _commit_candidate(loop, original, candidate, edit, persist_callback=persist_callback)
 
 
-def _daily_story_context(player_state: Any) -> str:
+def _daily_story_context(player_state: Any, language: str = "zh") -> str:
+    from src.game.prior_narrative import prior_context
+
     records = getattr(player_state, "day_history", [])[-5:]
-    return "\n".join(
+    background = prior_context(
+        getattr(player_state, "prior_narrative", None),
+        int((getattr(player_state, "timeline", None) or {}).get("day_index", 0)), language,
+    )
+    history = "\n".join(
         str(record.get("event_description") or record.get("summary") or "")
         for record in records
         if isinstance(record, dict)
     )
+    return "\n".join(filter(None, (background, history)))

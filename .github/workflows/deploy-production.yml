@@ -245,6 +245,7 @@ jobs:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           GITHUB_DEPLOY_TOKEN: ${{ github.token }}
           STORY_SLEEP_MEMBER_PUBLIC_IDS: ${{ vars.STORY_SLEEP_MEMBER_PUBLIC_IDS }}
+          STORY_IMPORT_MEMBER_PUBLIC_IDS: ${{ vars.STORY_IMPORT_MEMBER_PUBLIC_IDS }}
         run: |
           set -euo pipefail
           if [ -z "${MINIMAX_API_KEY}" ]; then
@@ -257,10 +258,14 @@ jobs:
             echo "Invalid sleep mode member list." >&2
             exit 1
           fi
+          if [[ -n "$STORY_IMPORT_MEMBER_PUBLIC_IDS" && ! "$STORY_IMPORT_MEMBER_PUBLIC_IDS" =~ ^[A-Z0-9]{8}(,[A-Z0-9]{8})*$ ]]; then
+            echo "Invalid story import member list." >&2
+            exit 1
+          fi
           MINIMAX_API_KEY_B64="$(printf '%s' "${MINIMAX_API_KEY}" | base64 | tr -d '\n')"
           GITHUB_DEPLOY_TOKEN_B64="$(printf '%s' "${GITHUB_DEPLOY_TOKEN}" | base64 | tr -d '\n')"
           ssh -i ~/.ssh/ecs_deploy_key "${ECS_USER}@${ECS_HOST}" \
-            "DEPLOY_REF='${DEPLOY_REF}' DEPLOY_SHA='${DEPLOY_SHA}' ECS_DEPLOY_PATH='${ECS_DEPLOY_PATH}' MINIMAX_API_KEY_B64='${MINIMAX_API_KEY_B64}' GITHUB_DEPLOY_TOKEN_B64='${GITHUB_DEPLOY_TOKEN_B64}' STORY_SLEEP_MEMBER_PUBLIC_IDS='${STORY_SLEEP_MEMBER_PUBLIC_IDS}' bash -s" <<'EOF'
+            "DEPLOY_REF='${DEPLOY_REF}' DEPLOY_SHA='${DEPLOY_SHA}' ECS_DEPLOY_PATH='${ECS_DEPLOY_PATH}' MINIMAX_API_KEY_B64='${MINIMAX_API_KEY_B64}' GITHUB_DEPLOY_TOKEN_B64='${GITHUB_DEPLOY_TOKEN_B64}' STORY_SLEEP_MEMBER_PUBLIC_IDS='${STORY_SLEEP_MEMBER_PUBLIC_IDS}' STORY_IMPORT_MEMBER_PUBLIC_IDS='${STORY_IMPORT_MEMBER_PUBLIC_IDS}' bash -s" <<'EOF'
           set -euo pipefail
           CANONICAL_DEPLOY_PATH="/opt/story2"
           if [ "${ECS_DEPLOY_PATH}" != "${CANONICAL_DEPLOY_PATH}" ]; then
@@ -309,6 +314,7 @@ jobs:
               "MINIMAX_TTS_MODEL": os.environ["MINIMAX_TTS_MODEL"],
               "STORY_TTS_AUTO_READ_DEFAULT_ENABLED": os.environ["STORY_TTS_AUTO_READ_DEFAULT_ENABLED"],
               "STORY_SLEEP_MEMBER_PUBLIC_IDS": os.environ["STORY_SLEEP_MEMBER_PUBLIC_IDS"],
+              "STORY_IMPORT_MEMBER_PUBLIC_IDS": os.environ["STORY_IMPORT_MEMBER_PUBLIC_IDS"],
               "ENABLE_DAILY_TIMELINE_V2": os.environ["ENABLE_DAILY_TIMELINE_V2"],
               "ENABLE_DAILY_WORLD_PROJECTION_V1": os.environ["ENABLE_DAILY_WORLD_PROJECTION_V1"],
               "MINIMAX_TIMEOUT_SECONDS": os.environ["MINIMAX_TIMEOUT_SECONDS"],
