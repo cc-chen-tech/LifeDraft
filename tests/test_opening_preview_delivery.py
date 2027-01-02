@@ -102,8 +102,20 @@ async def test_non_api_opening_callback_still_receives_the_entire_story(monkeypa
     assert "".join(chunks) == full == INTRO + TAIL and len(calls) == 1
 
 
-@pytest.mark.parametrize("reason", ["length", "content_filter", None])
-async def test_abnormal_finish_keeps_the_unfinished_fragment_private(monkeypatch, opening, reason):
+@pytest.mark.parametrize(
+    "packets,reason,preview",
+    [
+        (INTRO + CUT, "length", [INTRO]),
+        (INTRO + CUT, None, [INTRO]),
+        # A filtered packet cannot contribute even a complete first sentence.
+        (INTRO + CUT, "content_filter", []),
+        # Text emitted before the refusal stays visible. The last packet and
+        # the buffered, unfinished tail must never reach the subscriber.
+        ([INTRO + CUT, TAIL], "content_filter", [INTRO]),
+    ],
+    ids=["length", "no-finish", "filtered-first-frame", "filtered-after-preview"],
+)
+async def test_abnormal_finish_keeps_the_unfinished_fragment_private(monkeypatch, opening, packets, reason, preview):
     from config.settings import settings
     from tests.test_story_policy_shadow_contract import local_provider
 
@@ -111,12 +123,13 @@ async def test_abnormal_finish_keeps_the_unfinished_fragment_private(monkeypatch
     monkeypatch.setenv("ENABLE_MODEL_FALLBACK", "false")
     monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "true")
     monkeypatch.delenv("E2E_DETERMINISTIC_STORY", raising=False)
-    with local_provider((INTRO + CUT, reason), ("", "content_filter")) as (generator, calls):
+    with local_provider((packets, reason), ("", "content_filter")) as (generator, calls):
         monkeypatch.setattr(settings, "OPENAI_API_KEY", "local-only")
         monkeypatch.setattr(settings, "OPENAI_BASE_URL", str(generator.ai_client.client.base_url))
         rows = await _events(await character.generate_opening_story(req))
     assert rows[-1][0] == "error" and character._opening_story_cache[key]["result"] is None
-    assert [text for kind, text in rows if kind == "story"] == [INTRO]
+    assert [text for kind, text in rows if kind == "story"] == preview
+    assert not any(kind == "complete" for kind, _ in rows)
     assert len(calls) == (2 if reason == "length" else 1)
 
 
