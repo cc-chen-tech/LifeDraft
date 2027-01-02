@@ -415,3 +415,24 @@ def test_worker_fences_length_changes_at_claim_and_at_publication(game, demanded
         assert task.status == "invalidated" and task.error_code == "source_mismatch"
         assert task.next_event_json is None
     assert len(_saved(game)["day_history"]) == int(demanded)
+
+
+def test_listening_cache_separates_conditional_actions_without_changing_the_other_modes():
+    state, event = _state(), _event()
+    state.daily_chapter_length = "listen"
+    source = compute_projection_source_hash(event.event_description, event.options)
+    data = state.model_dump(mode="json", exclude={"scene_versions", "resume_view"})
+    for payoff in (False, True):
+        set_feature("daily_choice_payoff", payoff)
+        payload = {"event": event.model_dump(mode="json"), "state": data, "chapter_length": "daily-listen-v1"}
+        origin = source
+        if payoff:
+            payload["writer"] = "choice-payoff-v3"
+            origin = hashlib.sha256(("choice-payoff-v3:" + source).encode()).hexdigest()
+        old_source = hashlib.sha256(("daily-listen-v1:" + origin).encode()).hexdigest()
+        old_payload = hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        value = prefetch.canonical_prefetch_fingerprint(state, event)
+        assert (value[:64] != old_source) == payoff
+        assert (value[64:] != old_payload) == payoff
