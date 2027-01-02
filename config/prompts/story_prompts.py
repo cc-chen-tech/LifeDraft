@@ -1327,6 +1327,7 @@ def build_daily_story_mode_constraint(
     language: str,
     *,
     history_context: str = "",
+    prior_record: str = "",
 ) -> str:
     """Build daily-only continuity and personalized first-opening constraints."""
     timeline = _daily_prompt_timeline(player_state)
@@ -1394,13 +1395,19 @@ def build_daily_story_mode_constraint(
         if missing_action:
             prior_context = f"昨日完整故事：{story}" if language == "zh" else f"Previous full story: {story}"
         elif language == "zh":
+            source = (
+                f"昨日已接受的全文，仅用于查考上一天发生的事（引号里也可能在回忆更早的话，以实际说话时间为准）。\n{prior_record}\n【昨日原文结束】"
+                if prior_record else f"昨日完整故事：{story}"
+            )
             prior_context = (
-                f"昨日完整故事：{story}\n"
+                f"{source}\n"
                 f"昨日选择：{choice}\n"
                 f"昨日实际结算：{prior[0].get('effects_applied', {})}\n"
                 "昨日对话、见面和承诺只能引用昨日正文已发生的事。"
                 + ("昨日已包含选择后的正文。从已发生的结果往下写，尚未得到的答复仍可争取。"
                    if continued else
+                   "上一章末尾到本章之间隔了一夜。玩家选的是要做什么，不是已经做成了什么。若行动原定就在昨日余下的时辰，开头用一两句补写当时如何尝试或为何受阻，今天接着写影响。若约在今天，就到时再写，别抢先做完。"
+                   if prior_record else
                    "昨日选择是今天要写出的行动，不要假设已经执行或已经得到答复。昨日若只写到一方提问，就从今天的回应写起。")
             )
         else:
@@ -1465,14 +1472,27 @@ def build_daily_story_mode_constraint(
                 "收尾留给玩家一个因今天的结果才出现、过一夜仍有意义的取舍，不预写明天，别重复旧决定。"
             )
             if daily_chapter_length(player_state, language) == "listen":
-                ending += (
-                    "按约3000字安排今天的行动。把篇幅用在局面改变之后。"
-                    "开篇让昨日的行动碰上一个有自己打算的人。到中段，给一件读者等了许久的事一个明确结果。"
-                    "接着让当事人据此真的做一件原先不会做的事，使原有办法行不通或打开新的路。"
-                    "写到有人当场付出代价或得到好处，再写余波，可以很安静。"
-                    "线索到手后要用它办事。别再以多查一处、又约一次或坐等消息代替结果。"
-                    "不要用反复收放物件、复述刚才的对话凑字，也不要替玩家拍板下一次取舍。"
-                )
+                if prior_record:
+                    ending += (
+                        "\n\n【写给已经一路听到今天的人】约3000字，含标点，全文最多3200字。"
+                        "\n开场先听见人物说话或看见当事人正做的事，必要的时地穿插进去。不要重演昨天的起笔和收尾。"
+                        "开头用一小段写清所选行动如何兑现，当天到期的事也必须在文中有下文。"
+                        "\n把主要篇幅留给决定性的下一场。让最受这次行动影响的那个人到场。"
+                        "他有一样东西要保住。他必须现在做决定，并亲自动手。他的做法使主角原来的打算忽然不再合用。"
+                        "给他足够的理由，让读者先能理解他，再感到意外。要让一件纠缠很久的事真有了结。"
+                        "\n余波也要写足。写出别人付出的代价，写出事情如何反过来改变两个人的关系或处境。"
+                        "听众关心的是人会怎么样。只发现一个新名字、一件物证、又约好明天再查，故事就还没写完。"
+                        "停在一个有分量的回答或实际后果上，把因此产生的新两难交给玩家。"
+                    )
+                else:
+                    ending += (
+                        "按约3000字安排今天的行动。把篇幅用在局面改变之后。"
+                        "开篇让昨日的行动碰上一个有自己打算的人。到中段，给一件读者等了许久的事一个明确结果。"
+                        "接着让当事人据此真的做一件原先不会做的事，使原有办法行不通或打开新的路。"
+                        "写到有人当场付出代价或得到好处，再写余波，可以很安静。"
+                        "线索到手后要用它办事。别再以多查一处、又约一次或坐等消息代替结果。"
+                        "不要用反复收放物件、复述刚才的对话凑字，也不要替玩家拍板下一次取舍。"
+                    )
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
@@ -2206,6 +2226,7 @@ def get_round_event_prompt(
     quality_level: str = "expert",  # ★ 叙事质量级别
     player_name: Optional[str] = None,  # ★ 主角名称
     daily_instructions: str = "",
+    listening_references: str = "",
 ) -> str:
     """
     Generate prompt for a single round's story within a week.
@@ -2366,7 +2387,9 @@ def get_round_event_prompt(
     common_constraints = _build_common_story_constraints(language, quality_level, follow_through=follow_through)
     pacing_guard = _build_round_pacing_guard(language)
     direction = ""
-    if daily_mode:
+    if follow_through and listening_references:
+        direction = listening_references
+    elif daily_mode:
         direction = scene_direction(
             player_state, character_settings or {}, protagonist_name or "",
             available_people, pending_storylines, language,

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from sqlalchemy.orm import Session
 
-from config.feature_flags import get_feature
+from config.feature_flags import get_feature, use_listening_guide
 
 from src.ai.budgets import NarrativeBudget, length_correction, resolve_daily_round_budget
 from src.ai.daily_replay import repeats_daily_story
@@ -86,6 +86,8 @@ def _with_current_length(db: Session, game_id: int, state: Any, language: str) -
 
 
 def _listening_writer() -> str:
+    if use_listening_guide():
+        return "daily-listen-v3"
     return "daily-listen-v2" if get_feature("daily_choice_payoff") else "daily-listen-v1"
 
 

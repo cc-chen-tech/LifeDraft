@@ -42,6 +42,7 @@ class FeatureFlags(TypedDict, total=False):
     daily_recommended_tts_prefetch: bool
     daily_choice_payoff: bool
     daily_listening_length: bool
+    daily_listening_guide: bool
     compact_daily_opening_prompt: bool
     daily_enrichment_history: bool
     daily_world_projection_v1: bool
@@ -74,6 +75,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "daily_recommended_tts_prefetch": "ENABLE_DAILY_RECOMMENDED_TTS_PREFETCH",
     "daily_choice_payoff": "ENABLE_DAILY_CHOICE_PAYOFF",
     "daily_listening_length": "ENABLE_DAILY_LISTENING_LENGTH",
+    "daily_listening_guide": "ENABLE_DAILY_LISTENING_GUIDE",
     "compact_daily_opening_prompt": "ENABLE_COMPACT_DAILY_OPENING_PROMPT",
     "daily_enrichment_history": "ENABLE_DAILY_ENRICHMENT_HISTORY",
     "daily_world_projection_v1": "ENABLE_DAILY_WORLD_PROJECTION_V1",
@@ -105,6 +107,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "daily_recommended_tts_prefetch": False,
     "daily_choice_payoff": False,
     "daily_listening_length": False,
+    "daily_listening_guide": False,
     "compact_daily_opening_prompt": False,
     "daily_enrichment_history": False,
     "daily_world_projection_v1": False,
@@ -140,6 +143,15 @@ def get_feature(name: str) -> bool:
     # 3. Return default (False for unknown flags)
     default: bool = bool(FEATURE_DEFAULTS.get(name, False))
     return default
+
+
+def use_listening_guide() -> bool:
+    """The writer and the speculative cache must use the same set of prerequisites."""
+    return (
+        get_feature("daily_listening_guide") and get_feature("daily_choice_payoff")
+        and get_feature("daily_world_projection_v1")
+        and get_feature("daily_enrichment_history") and get_feature("daily_story_evidence")
+    )
 
 
 def protect_narrative_candidates(game_id: object) -> bool:
