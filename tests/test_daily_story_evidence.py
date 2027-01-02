@@ -71,7 +71,7 @@ def test_daily_extraction_sdk_limits_and_landmark_sources(enabled, evidence_is_i
         assert bool(changes.get("narrative_memory", {}).get("landmark")) is has_quote
         for request in requests:
             assert request["max_tokens"] == 4096
-            assert request.get("thinking") == ({"type": "disabled"} if enabled else None)
+            assert request.get("thinking") == {"type": "disabled"}
             visible = request["messages"][1]["content"]
             assert visible.count(choice) == int(evidence_is_in_story) + int(not enabled)
 
@@ -90,3 +90,46 @@ def test_entity_recognition_keeps_real_story_but_not_a_future_visit(enabled, dai
     assert projected["story_continuation"] == before["story_continuation"]
     assert (action not in str(projected)) is (daily and enabled)
     assert record == before
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("model", ["deepseek-v4-flash", "deepseek-v4-pro", "other-chat"])
+@pytest.mark.parametrize("operation", ["compress_narrative", "extract_world_updates"])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_daily_extraction_keeps_the_reply_budget_on_both_attempts(
+    language, model, operation, truncated,
+):
+    set_feature("daily_story_evidence", False)
+    story, choice = _sample(language)
+    promise = "学徒答应周五归还账本。" if language == "zh" else "The apprentice promised to return the ledger on Friday."
+    story += " " + promise
+    commitment = {"action": "new", "description": promise}
+    reply = json.dumps({"summary": story, "commitment_updates": [commitment]})
+    # A reasoning-only reply can hit the cap without producing a single JSON token.
+    responses = [("", "length"), reply] if truncated else [reply]
+    with round_transport(*responses, language=language) as (_, args, _, requests, _):
+        client = args["option_generator"].client
+        client.model = model
+        generator = SummaryGenerator(client)
+        result = getattr(generator, operation)(story, choice, language)
+        assert not result.get("extraction_failed")
+        if operation == "compress_narrative":
+            assert result["summary"] == story
+        else:
+            assert result["commitment_updates"] == [commitment]
+            from src.game.state import PlayerState
+            from src.game.world_model_updater import WorldModelUpdater
+
+            state = PlayerState(player_name="林岚" if language == "zh" else "Mara")
+            WorldModelUpdater.process_commitment_updates(state, result["commitment_updates"])
+            obligations = state.world_model_data["active_commitments"]
+            assert len(obligations) == 1 and obligations[0]["status"] == "pending"
+            assert obligations[0]["description"] in story and choice not in story
+        assert len(requests) == len(responses)
+        for request in requests:
+            assert request["model"] == model
+            assert request["max_tokens"] == 4096
+            if model.startswith("deepseek-v4"):
+                assert request["thinking"] == {"type": "disabled"}
+            else:
+                assert "thinking" not in request

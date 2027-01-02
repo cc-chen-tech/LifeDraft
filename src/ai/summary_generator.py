@@ -366,9 +366,9 @@ class SummaryGenerator:
         story: str,
         choice: str,
         language: str,
-        pending_storylines: Optional[list] = None,
-        established_facts: Optional[list] = None,
-        character_habits: Optional[list] = None,
+        pending_storylines: Optional[list[Any]] = None,
+        established_facts: Optional[list[Any]] = None,
+        character_habits: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """
         Compress a story into a summary and evaluate storyline status.
@@ -536,7 +536,9 @@ class SummaryGenerator:
                     user_prompt=user_prompt,
                     temperature=0.5,
                     max_tokens=4096,
-                    thinking=False if observed else None,
+                    # DeepSeek can spend the entire reply budget reasoning, leaving
+                    # no JSON. Evidence selection only controls the prompt and memory.
+                    thinking=False,
                 )
 
                 data = extract_json(content)
@@ -604,8 +606,8 @@ class SummaryGenerator:
         story: str,
         choice: str,
         language: str,
-        established_facts: Optional[list] = None,
-        character_habits: Optional[list] = None,
+        established_facts: Optional[list[Any]] = None,
+        character_habits: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """
         World state extraction only: fact_updates, foreshadowing_seeds,
@@ -616,12 +618,10 @@ class SummaryGenerator:
         Returns:
             Dict with all world extraction fields.
         """
-        from config.feature_flags import get_feature
         from config.prompts import get_world_extraction_prompt
 
         logger.info(f"[WorldExtract] Extracting world updates from {len(story)} chars")
 
-        observed = get_feature("daily_story_evidence")
         prompt = get_world_extraction_prompt(
             story,
             choice,
@@ -658,7 +658,7 @@ class SummaryGenerator:
                     user_prompt=user_prompt,
                     temperature=0.5,
                     max_tokens=4096,
-                    thinking=False if observed else None,
+                    thinking=False,
                 )
 
                 data = extract_json(content)
@@ -777,9 +777,9 @@ class SummaryGenerator:
         story: str,
         choice: str,
         language: str,
-        pending_storylines: Optional[list] = None,
-        established_facts: Optional[list] = None,
-        character_habits: Optional[list] = None,
+        pending_storylines: Optional[list[Any]] = None,
+        established_facts: Optional[list[Any]] = None,
+        character_habits: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """P1-成本优化：叙事压缩 + 世界状态提取合并为一次 LLM 调用。
 
