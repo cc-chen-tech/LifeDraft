@@ -89,6 +89,8 @@ def test_sdk_receives_one_direction_even_after_a_large_shift():
     assert _ACTION in writer and _BEATS["reckoning"][0] in writer
     assert "从一件日常小事落笔" not in writer and "【节奏干预】" not in writer
     assert "今天就写出" in writer and "已经改变的处境" in options
+    assert "明天仍能做" in options and "transition_text" not in options
+    assert "今天约好的" in writer and "不预写明天" in writer
 
 
 def test_switch_preserves_legacy_prompt_and_opening():
@@ -348,3 +350,51 @@ def test_payoff_keeps_the_actor_and_saves_the_new_decision_for_later(level, lang
         assert agent not in build_daily_story_mode_constraint(
             {"timeline": build_daily_timeline(start_date="2026-01-01", day_index=0)}, {}, lang,
         )
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("day", [0, 1])
+def test_menu_is_an_overnight_decision_only_for_daily_stories(lang, day):
+    zh = lang == "zh"
+    state = dict(timeline=build_daily_timeline(start_date="2026-01-01", day_index=day),
+                 day_history=_days(day, {}))
+    with round_settings():
+        set_feature(_FLAG, False)
+        weekly = get_options_only_prompt(_STORY, {}, {}, lang)
+        initial = get_options_only_prompt(_STORY, state, {}, lang)
+        instant = "此刻能采取" if zh else "there and then"
+        assert instant in initial and "transition_text" in initial
+        set_feature(_FLAG, True)
+        assert get_options_only_prompt(_STORY, {}, {}, lang) == weekly
+        menu = get_options_only_prompt(_STORY, state, {}, lang)
+        assert instant not in menu
+        assert ("明天仍能做" if zh else "still possible tomorrow") in menu
+        assert "transition_text" not in menu
+        example = json.loads(menu.splitlines()[-1])
+        assert example["settled"] and example["open"]
+        assert len(example["options"]) == 3
+        assert sum(o["likely_choice"] for o in example["options"]) == 1
+        if day:
+            from config.prompts.story_prompts import build_daily_story_mode_constraint
+
+            writer = build_daily_story_mode_constraint(state, {}, lang)
+            assert ("今天约好的" if zh else "due today") in writer
+            assert ("一夜" if zh else "overnight") in writer
+        set_feature(_FLAG, False)
+        assert get_options_only_prompt(_STORY, state, {}, lang) == initial
+
+
+def test_private_status_in_a_menu_response_never_becomes_a_story_or_a_transition():
+    response = json.dumps(
+        {"settled": "INTERNAL_DONE", "open": "INTERNAL_DECISION", **json.loads(_OPTIONS)},
+        ensure_ascii=False,
+    )
+    with round_settings(), round_transport(_STORY, response, day=1, quality="fast") as session:
+        generate, args, tracker, requests, chunks = session
+        set_feature(_FLAG, True)
+        args["player_state"]["day_history"] = _days(1, {})
+        result = generate(**args)
+    assert "INTERNAL_" not in result.model_dump_json()
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (1, 0, 1)
+    assert "".join(chunks) == _STORY and result.event_description == _STORY
+    assert len(result.options) == 3 and len(requests) == 2

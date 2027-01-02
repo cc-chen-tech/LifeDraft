@@ -38,6 +38,24 @@ class ValidationWorldModelView:
     hard_established_facts: tuple[Any, ...]
 
 
+def author_context(world: Any, *, hints: Optional[str] = None) -> str:
+    """Keep complete accepted scenes ahead of advisory, unverified data."""
+    from config.feature_flags import get_feature
+
+    pages = getattr(world, "canonical_tail", "")
+    if hints is None:
+        hints = getattr(world, "soft_context", "")
+    # Older saves can have a second, much longer history of inferred facts
+    # and superseded deadlines. Do not truncate that JSON into assertions.
+    # Neither the hard model nor the evidence used by its judge is changed.
+    if (
+        pages and hints and len(hints) > 4096
+        and get_feature("daily_choice_payoff") and get_feature("daily_world_projection_v1")
+    ):
+        return str(pages)
+    return "\n\n".join(value for value in (pages, hints) if value)
+
+
 def _day_index(record: Mapping[str, Any]) -> int:
     try:
         return int(record.get("day_index") or 0)

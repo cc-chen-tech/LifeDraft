@@ -24,7 +24,8 @@ from config.prompts._helpers import (
     build_realistic_modern_world_boundary,
 )
 from src.ai.daily_scene import (
-    active_thread_source, daily_records, option_direction, recent_decisions, scene_direction, writing_choice_outcome,
+    active_thread_source, daily_records, next_day_actions, option_direction, recent_decisions,
+    scene_direction, writing_choice_outcome,
 )
 from src.ai.budgets import (
     NarrativeKind,
@@ -1431,9 +1432,21 @@ def build_daily_story_mode_constraint(
                     "若选择是委托或等待，写出托付或等待的实际影响。"
                 )
             ending = (
+                f"第{day_index}天的明日是今天（第{day_number}天）。按说话当天算，不把回忆、传闻或猜测当约定。"
+                "昨天交代的约期与玩家选的行动若同时挤在今天，按先后写清，不能顺延成新约。"
                 "给结果留出篇幅。若受阻，写清谁因此失去了机会、保住了什么或改变了立场。"
-                "若已办成，就让结果生效。收尾留给玩家一个因今天的结果才出现的取舍，别把旧决定换个问法再交回来。"
+                "今天约好的见面、答复或交付要写到当事人的回应。若落空，写出缘由和后果。"
+                "时间紧的旧选择，交代这一夜如何接上，别把昨晚当成今天。"
+                "收尾留给玩家一个因今天的结果才出现、过一夜仍有意义的取舍，不预写明天，别重复旧决定。"
             )
+            if daily_chapter_length(player_state, language) == "listen":
+                ending += (
+                    "开篇尽快让行动见到结果，随后写出这个结果怎样改变了一个人的打算。"
+                    "有人得到一直想要的东西，也可能为它付出代价。用现场发生的事让读者看见，"
+                    "别靠又一条线索、另一个新人物或未曾写过的往事制造波折。"
+                    "后半章写结果带来的余波，可以安静。不要让主角替玩家拍板下一次取舍。"
+                    "已经发生的交接、答复与拒绝，本章后面不能又恢复成等待。"
+                )
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
@@ -1474,8 +1487,10 @@ def build_daily_story_mode_constraint(
             )
         ending = (
             "Give the outcome room. If blocked, show whose opportunity, security or allegiance changed. "
-            "If achieved, let it stand. Leave one new decision made possible by today's outcome. "
-            "Do not ask again for a decision already made."
+            "For a meeting, answer or delivery due today, show the response or what prevented it and at what cost. "
+            "For an immediate choice, bridge the overnight gap without moving last night into today. "
+            "Leave a new decision made possible by today's outcome that still matters tomorrow. "
+            "Do not write tomorrow or repeat a decision."
         )
     today = f"{date} (day {day_number})" if date else f"day {day_number}"
     return f"""
@@ -1488,7 +1503,7 @@ Profiles describe the starting situation. Plans, foreshadowing and possible cons
 Write today's complete story{continuity}. {ending}{first_day_en}"""
 
 
-def _option_output_example(language: str, daily: bool) -> str:
+def _option_output_example(language: str, daily: bool, *, overnight: bool = False) -> str:
     """Show a complete set so the schema example agrees with the requested choice count."""
     import json
 
@@ -1501,13 +1516,19 @@ def _option_output_example(language: str, daily: bool) -> str:
         }
         if tag == "A":
             option["effects"]["relationships"] = {}
-        if daily:
+        if daily and not overnight:
             option["transition_text"] = (
                 f"对应行动{tag}的含蓄次日转场句"
                 if language == "zh" else f"A transition to tomorrow for action {tag}."
             )
         options.append(option)
-    return json.dumps({"options": options}, ensure_ascii=False)
+    # Only the options are published. Transitions are assigned locally.
+    example: Dict[str, Any] = {}
+    if overnight:
+        example["settled"] = "已发生的变化" if language == "zh" else "What changed"
+        example["open"] = "主角还要决定的事" if language == "zh" else "The remaining decision"
+    example["options"] = options
+    return json.dumps(example, ensure_ascii=False)
 
 
 def get_options_only_prompt(
@@ -1552,6 +1573,7 @@ def get_options_only_prompt(
 
     timeline = player_state.get("timeline")
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+    overnight = daily_mode and get_feature("daily_choice_payoff")
     direction = option_direction(player_state, character_settings or {}, language) if daily_mode else ""
     earlier = active_thread_source(player_state, language, already_shown=story_description) if daily_mode else ""
     # Never echo persisted transition prose into a model prompt. The local
@@ -1616,6 +1638,13 @@ def get_options_only_prompt(
             if daily_mode
             else ""
         )
+        action = "写出主角此刻能采取的具体行动。"
+        if overnight:
+            action = next_day_actions(language)
+            daily_transition_requirement = (
+                "\n7. 先按结尾核对已经生效的变化和仍由主角决定的一件事，分别写入 settled 和 open，各限20字。"
+                "别把提议算成答应。若要推翻已经生效的安排，写明改哪一项。"
+            )
         option_length_requirement = resolve_option_length_requirement("zh")
         return f"""你是一个人生模拟游戏的选项生成器。基于以下故事描述，生成恰好3个用户可以选择的选项。
 
@@ -1626,7 +1655,7 @@ def get_options_only_prompt(
 {people_list}{char_section}{recent_choices_section}{recent_transitions_section}{direction}
 
 【要求】
-1. 看清最后几段的决策点，写出主角此刻能采取的具体行动。符合人物身份、时代和性格，避免“继续前进”“思考一下”等空话。
+1. 看清最后几段的决策点，{action}符合人物身份、时代和性格，避免“继续前进”“思考一下”等空话。
 2. 每个选项{option_length_requirement}；过长的选项必须重写
 3. 每个选项明确列出对【精力(energy)、情绪(mood)、学识(knowledge)】的影响值
 4. 选项应呈现真实的权衡取舍，不应有明显最优选项
@@ -1635,7 +1664,7 @@ def get_options_only_prompt(
 
 【输出格式】
 仅返回有效的JSON格式：
-{_option_output_example(language, daily_mode)}"""
+{_option_output_example(language, daily_mode, overnight=overnight)}"""
     else:
         char_section_en = (
             f"\n\n[Character Background]\n{char_context_str}"
@@ -1663,6 +1692,14 @@ def get_options_only_prompt(
             if daily_mode
             else ""
         )
+        action = "Give concrete actions the protagonist can take there and then."
+        if overnight:
+            action = next_day_actions(language)
+            daily_transition_requirement_en = (
+                "\n8. First give settled and open, at most 12 words each. What has taken effect by the end? "
+                "What is left for the protagonist to decide? Distinguish proposals from agreements. "
+                "If reversing an agreement, name the term to change."
+            )
         option_length_requirement = resolve_option_length_requirement("en")
         return f"""You are an options generator for a life simulation game. Based on the following story description, generate exactly 3 options for the user to choose from.
 
@@ -1673,7 +1710,7 @@ def get_options_only_prompt(
 {people_list}{char_section_en}{recent_choices_section_en}{recent_transitions_section_en}{direction}
 
 [Requirements]
-1. Read the final paragraphs to identify the decision. Give concrete actions the protagonist can take there and then.
+1. Read the final paragraphs to identify the decision. {action}
 2. Respect the protagonist's identity, era and personality. Avoid vague phrases like "Think about it".
 3. Each option should be {option_length_requirement}; any option over 16 words must be rewritten
 4. Each option clearly lists effects on [energy, mood, knowledge]
@@ -1683,7 +1720,7 @@ def get_options_only_prompt(
 
 [Output Format]
 Return ONLY valid JSON:
-{_option_output_example(language, daily_mode)}"""
+{_option_output_example(language, daily_mode, overnight=overnight)}"""
 
 
 def get_story_only_prompt(
@@ -2342,6 +2379,15 @@ def get_round_event_prompt(
 {round_context}
 
 请基于上述经历继续发展故事，保持连贯性。"""
+
+        if follow_through and round_context:
+            # Put the actual chronological text after the fallible scene
+            # suggestions, next to the selected action. Render it only once.
+            direction += (
+                "\n\n【按日期回看已接受的正文与选择】\n" + round_context
+                + "\n【回看结束】后文的实际变化优先。旧约从当时算，再次提及不会重新起算。"
+            )
+            context_section = ""
 
         # ★ 构建叙事引擎增强约束块（round）
         round_enhancements_zh = ""

@@ -123,8 +123,8 @@ def test_only_listening_separates_both_halves_of_the_legacy_fingerprint(payoff):
     source = compute_projection_source_hash(event.event_description, event.options)
     payload = {"event": event.model_dump(mode="json"), "state": data}
     if payoff:
-        payload["writer"] = "choice-payoff-v1"
-        source = hashlib.sha256(("choice-payoff-v1:" + source).encode()).hexdigest()
+        payload["writer"] = "choice-payoff-v2"
+        source = hashlib.sha256(("choice-payoff-v2:" + source).encode()).hexdigest()
     prior = source + hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
