@@ -283,14 +283,13 @@ def analyze(
             archive[part["chapter"]]["summary"] += note.summary
     profile = Profile.model_validate(previous)
     profile.ground_entities(chapters)
-    # A dangling final paragraph belongs to the playable text. Keep its exact
+    # An unfinished sentence belongs to the playable text. Keep its exact
     # original in the private archive so a failed write can be retried losslessly.
     end = chapters[-1].text
     carry = ""
     if pdf and not re.search(r"""[。！？.!?…」』’”"）)]$""", end):
-        carry = end.split("\n\n")[-1]
-        if len(carry) > 800:
-            carry = re.split(r"(?<=[。！？.!?])", carry)[-1][-800:]
+        paragraph = end.split("\n\n")[-1]
+        carry = re.split(r"""(?:[。！？!?]|\.(?=\s))[」』’”"]*\s*""", paragraph)[-1][-800:]
     return {
         "language": language,
         "chapters": archive,
@@ -304,13 +303,14 @@ def _opening(raw: Any, draft: dict[str, Any]) -> Opening:
     opening = Opening.model_validate(raw)
     text = _compact(opening.text)
     end = _compact(draft["chapters"][-1]["text"])
+    carry = _compact(draft["carry"])
     if (
         sum(option.likely_choice for option in opening.options) != 1
         or any(is_interface_option(o.text) for o in opening.options)
         or len({o.text for o in opening.options}) != len(opening.options)
         or text[:45] in end
         or (len(end) >= 10 and end[-min(20, len(end)) :] in text[:120])
-        or (draft["carry"] and _compact(draft["carry"]) in text[: len(draft["carry"]) + 10])
+        or (len(carry) >= 5 and carry in text[: len(carry) + 10])
         or re.match(r"(?:好的[，,！]|以下是|作为AI|#{1,4}|第[一二三四五六七八九十百\d]+章)", text)
     ):
         raise ValueError

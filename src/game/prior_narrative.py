@@ -10,6 +10,12 @@ def perspective_of(state: dict[str, Any]) -> str:
     return str(value) if value in ("first", "second") else "third"
 
 
+def narrative_person(perspective: str, language: str) -> str:
+    if language == "zh":
+        return {"first": "第一人称", "second": "第二人称", "third": "第三人称"}[perspective]
+    return f"{perspective}-person"
+
+
 def prior_context(prior: Any, day: int, language: str) -> str:
     if not isinstance(prior, dict) or not prior.get("memory"):
         return ""
@@ -20,7 +26,7 @@ def prior_context(prior: Any, day: int, language: str) -> str:
     data = json.dumps(facts, ensure_ascii=False)
     perspective = perspective_of({"prior_narrative": prior})
     if language == "zh":
-        person = {"first": "第一人称", "second": "第二人称", "third": "第三人称"}[perspective]
+        person = narrative_person(perspective, language)
         direction = (
             "紧接最后一幕。若有未完的 carry，逐字保留在正文开头并接完这句话。不要重写身世或另起开场。"
             if day == 0

@@ -271,6 +271,7 @@ def deterministic_e2e_response(
     if system_prompt.startswith("你在处理一部小说。"):
         return _ferry_fixture(user_prompt)
     if (narrative_budget is not None and "旁白使用第一人称" in system_prompt
+            and "第三人称" not in user_prompt and "第三人称" not in system_prompt
             and all(token in user_prompt for token in ("沿用原故事的第一人称", "父亲失踪七年", "先检查箱底的票根"))):
         return _ferry_day_two(narrative_budget)
     if system_prompt == CONSISTENCY_VALIDATOR_ZH and narrative_budget is not None:

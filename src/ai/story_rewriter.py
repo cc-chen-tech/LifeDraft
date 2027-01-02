@@ -35,6 +35,7 @@ from src.ai.story_exceptions import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.game.daily_timeline import is_daily_timeline
+from src.game.prior_narrative import narrative_person, perspective_of
 from src.game.story_edit import selection_bounds
 from src.observability.story_policy_shadow import observe_story
 
@@ -185,13 +186,15 @@ class StoryRewriter:
 
     @staticmethod
     def _check_revision(
-        story: str, settings: Optional[Dict[str, Any]], language: str
+        story: str, settings: Optional[Dict[str, Any]], language: str,
+        state: Optional[Dict[str, Any]] = None,
     ) -> "QuickValidationResult":
         from config.prompts._helpers import _collect_available_people
         from src.ai.quick_validator import quick_validate_story
 
         return quick_validate_story(
             story_text=story,
+            perspective=perspective_of(state or {}),
             character_settings=settings or {},
             available_people=[
                 person["name"]
@@ -212,7 +215,7 @@ class StoryRewriter:
     ) -> str:
         """Check the actual edited draft locally before the consistency judge sees it."""
         story = self._call_prose(shadow_entry=shadow_entry, **kwargs)
-        result = self._check_revision(story, settings, kwargs["language"])
+        result = self._check_revision(story, settings, kwargs["language"], shadow_state)
         observe_story(
             story, entry=shadow_entry, phase="quick", language=kwargs["language"], owner=self,
             old_action="accept" if result.passed else "reject", state=shadow_state,
@@ -311,6 +314,7 @@ class StoryRewriter:
         Returns:
             Rewritten complete story
         """
+        person = narrative_person(perspective_of(player_state or {}), language)
         segment_to_replace = segment_to_replace or full_story
         bounds = selection_bounds(full_story, segment_to_replace)
         selection = bounds if segment_to_replace != full_story else None
@@ -362,7 +366,7 @@ class StoryRewriter:
 
 {title_constraint}
 
-旁白用第三人称。对白、日记和书信保留原有的人称。
+旁白用{person}。对白、日记和书信保留原有的人称。
 1. 满足用户的改写要求
 2. 保持与前后文的逻辑一致性
 3. 保持与角色设定的一致性
@@ -396,7 +400,7 @@ class StoryRewriter:
 
 {title_constraint}
 
-Use third-person narration. Keep the original voice of dialogue, diaries and letters.
+Use {person} narration. Keep the original voice of dialogue, diaries and letters.
 1. Satisfy the user's rewrite requirements
 2. Maintain logical consistency with the surrounding text
 3. Maintain consistency with character settings
@@ -476,7 +480,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             # A consistency repair or guardrail can also change unselected text.
             if selection:
                 rewritten_story = _merge_selection(rewritten_story, selection)
-            assembled = self._check_revision(rewritten_story, character_settings, language)
+            assembled = self._check_revision(rewritten_story, character_settings, language, player_state)
             observe_story(
                 rewritten_story, entry="selection" if selection else "rewrite", phase="assembled",
                 edit_source=full_story,
@@ -517,7 +521,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
         if not rewritten_story.strip():
             raise ValueError("empty_rewrite")
 
-        result = self._check_revision(rewritten_story, character_settings, language)
+        result = self._check_revision(rewritten_story, character_settings, language, player_state)
         observe_story(
             rewritten_story, entry="selection" if selection else "rewrite", phase="quick", language=language,
             old_action="accept" if result.passed else "reject", owner=self,
@@ -566,7 +570,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             presence_penalty=0.3,
             thinking=False,
         )
-        retry_result = self._check_revision(retry_story, character_settings, language)
+        retry_result = self._check_revision(retry_story, character_settings, language, player_state)
         observe_story(
             retry_story, entry="selection" if selection else "rewrite", phase="quick", language=language,
             old_action="accept" if retry_result.passed else "reject", owner=self,
@@ -689,7 +693,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                 thinking=False,
             )
 
-            quick_result = self._check_revision(regenerated_story, character_settings, language)
+            quick_result = self._check_revision(regenerated_story, character_settings, language, player_state)
             observe_story(
                 regenerated_story, entry="regenerate", phase="quick", language=language,
                 old_action="accept" if quick_result.passed else "reject", owner=self,
@@ -739,7 +743,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                     presence_penalty=0.3,
                     thinking=False,
                 )
-                retry_result = self._check_revision(regenerated_story, character_settings, language)
+                retry_result = self._check_revision(regenerated_story, character_settings, language, player_state)
                 observe_story(
                     regenerated_story, entry="regenerate", phase="quick", language=language,
                     old_action="accept" if retry_result.passed else "reject", owner=self,

@@ -35,6 +35,7 @@ from src.ai.budgets import (
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
+from src.game.prior_narrative import narrative_person, perspective_of
 from src.game.profile_name import looks_like_generated_session_name
 from src.game.relationship_authority import (
     build_required_cast_constraints, companion_context, extract_required_key_people,
@@ -1330,7 +1331,7 @@ def build_daily_story_mode_constraint(
     prior_record: str = "",
 ) -> str:
     """Build daily-only continuity and personalized first-opening constraints."""
-    from src.game.prior_narrative import prior_context as backstory, perspective_of
+    from src.game.prior_narrative import prior_context as backstory
 
     timeline = _daily_prompt_timeline(player_state)
     if not timeline:
@@ -1349,6 +1350,7 @@ def build_daily_story_mode_constraint(
         prior = yesterday if len(yesterday) == 1 else []
         follow_through = writing_choice_outcome(player_state, settled)
         missing_action = not follow_through
+    perspective = perspective_of(player_state)
     prior_context = ""
     continued = False
     if day_index == 0:
@@ -1365,9 +1367,9 @@ def build_daily_story_mode_constraint(
             action = sanitize_user_choice(history[0]["choice"])
             if action:
                 prior_context = (
-                    f"今天要写出的行动：{action}。用第三人称写出过程，结果尚未确定。"
+                    f"今天要写出的行动：{action}。用{narrative_person(perspective, language)}写出过程，结果尚未确定。"
                     if language == "zh" else
-                    f"Action to show today: {action}. Use third person and leave the outcome open."
+                    f"Action to show today: {action}. Use {perspective} person and leave the outcome open."
                 )
     elif prior and isinstance(prior[0], dict):
         story = str(prior[0].get("event_description") or "").strip()
@@ -1435,7 +1437,6 @@ def build_daily_story_mode_constraint(
         life_vision = sanitize_persisted_life_vision(life_vision)
 
     background = backstory(player_state.get("prior_narrative"), day_index, language)
-    perspective = perspective_of(player_state)
     if background:
         prior_context = background + "\n" + prior_context
     if language == "zh":
@@ -1501,7 +1502,7 @@ def build_daily_story_mode_constraint(
                     )
         if background:
             first_day = ""
-            person = {"first": "第一人称", "second": "第二人称", "third": "第三人称"}[perspective]
+            person = narrative_person(perspective, language)
             narration = narration.replace("第三人称", person).replace("，勿将选项里的“我”照搬进旁白", "")
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
@@ -2052,7 +2053,9 @@ def get_story_only_prompt(
         narrative_enhancements_en = "\n".join(_enhancement_parts_en)
 
     # ★ 构建公共叙事约束（根据质量级别）
-    common_constraints = _build_common_story_constraints(language, quality_level)
+    common_constraints = _build_common_story_constraints(
+        language, quality_level, perspective=perspective_of(player_state)
+    )
     length_requirement = resolve_prompt_length_requirement(
         NarrativeKind.ROUND, quality_level, language, daily=daily_mode, daily_state=player_state
     )
@@ -2403,7 +2406,9 @@ def get_round_event_prompt(
 
     # ★ 构建公共叙事约束（根据质量级别）
     follow_through = daily_mode and writing_choice_outcome(player_state)
-    common_constraints = _build_common_story_constraints(language, quality_level, follow_through=follow_through)
+    common_constraints = _build_common_story_constraints(
+        language, quality_level, follow_through=follow_through, perspective=perspective_of(player_state)
+    )
     pacing_guard = _build_round_pacing_guard(language)
     direction = ""
     if follow_through and listening_references:

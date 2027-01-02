@@ -111,8 +111,7 @@ def fake_provider(*, system_prompt, user_prompt, **kwargs):
 
 
 def test_two_phase_reader_history_then_playable_continuation():
-    from src.game.daily_generation_intent import (is_complete_daily_event,
-                                                  saved_daily_story)
+    from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
     from src.game.game_loop import GameLoop
     from src.game.state import PlayerState
     from src.services.story_import.narrative import analyze, write_opening
@@ -174,6 +173,68 @@ def test_two_phase_reader_history_then_playable_continuation():
     assert not any(
         "第一人称" in issue for issue in quick_validate_story(paragraph, perspective="first").issues
     )
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("quality", ["fast", "expert", "master"])
+def test_imported_voice_survives_all_mandatory_writing_rules(language, quality):
+    from config.prompts.story_prompts import get_round_event_prompt, get_story_only_prompt
+    from src.game.daily_timeline import build_daily_timeline
+
+    prior = {"memory": "The last boat", "perspective": "first"}
+    state = {
+        "prior_narrative": prior,
+        "player_name": "Ana",
+        "timeline_version": 2,
+        "week": 0,
+        "timeline": build_daily_timeline(start_date="2004-06-19", day_index=1),
+    }
+    prompts = [
+        get_round_event_prompt(state, language, 1, "", quality_level=quality),
+        get_story_only_prompt(state, language, quality_level=quality),
+    ]
+    for prompt in prompts:
+        assert (
+            "第三人称" not in prompt
+            and "third person" not in prompt
+            and "third-person" not in prompt
+        )
+        assert ("第一人称" if language == "zh" else "first-person") in prompt
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_first_person_rewrite_keeps_the_original_voice_and_does_not_reject_it(partial):
+    from src.ai.story_rewriter import StoryRewriter
+
+    original = "我拆开那封信。我拉开门。我走到岸边。我从口袋里摸出了船票。"
+    edited = "我收好那封信。我拉开门。我走到岸边。我从口袋里摸出了船票。"
+    client = Mock()
+    client.call.return_value = "<replacement>收好</replacement>" if partial else edited
+    rewritten = StoryRewriter(client).rewrite_story_segment(
+        original,
+        "拆开" if partial else original,
+        "把拆开改为收好",
+        {},
+        "那封信还在我手里。",
+        language="zh",
+        player_state={"prior_narrative": {"perspective": "first", "memory": "回水渡"}},
+    )
+    assert rewritten == edited and client.call.call_count == 1
+    prompt = client.call.call_args.kwargs["user_prompt"]
+    assert "第一人称" in prompt and "第三人称" not in prompt
+
+
+def test_unfinished_pdf_only_moves_the_last_sentence_even_when_typeset_on_one_line():
+    from src.services.story_import.narrative import analyze
+    from src.services.story_import.source import Chapter
+
+    client = Mock()
+    client.call_json.side_effect = fake_provider
+    before = "我收好父亲留下的船票。周叔看了我一眼。"
+    line = "周叔说：“明天有人来收钥匙，"
+    draft = analyze([Chapter("渡口", before + line)], client=client, pdf=True)
+    assert draft["carry"] == line
+    assert draft["chapters"][0]["text"] == before + line
 
 
 def test_no_future_request_and_every_segment_read_even_in_long_chapter():
