@@ -9,6 +9,8 @@ x-bounded-logging: &bounded-logging
 services:
   nginx:
     image: nginx:alpine
+    labels:
+      live.story101.nginx-config: "${STORY_NGINX_CONFIG_REVISION:-local}"
     ports:
       - "80:80"
       - "443:443"

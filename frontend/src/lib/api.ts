@@ -183,7 +183,7 @@ async function fetchWithRetry(
   const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
   // Both DELETE and paid collection operations can finish after the client disconnects.
   // Reconcile by reading the receipt or list, never by replaying a write.
-  const singleAttempt = creatingSave || (url.startsWith('/collection/') &&
+  const singleAttempt = creatingSave || ((url.startsWith('/collection/') || url.startsWith('/story-imports')) &&
     !!fetchOptions.method && fetchOptions.method !== 'GET');
   let lastError: Error | null = null;
   
@@ -489,7 +489,25 @@ function requestCollectionImage(
   });
 }
 
+export type ImportStatus = components["schemas"]["ImportStatus"];
+export type PriorChapter = components["schemas"]["PriorChapter"];
+
 export const api = {
+  storyImports: {
+    access: () => fetchJson<components["schemas"]["ImportAccess"]>('/story-imports', { cache: 'no-store' }),
+    start: (source: string | File, key: string) =>
+      fetchJson<ImportStatus>('/story-imports', {
+        method: 'POST', timeout: 120_000,
+        headers: {
+          'Content-Type': typeof source === 'string' ? 'application/json' : 'application/pdf',
+          'X-Import-Id': key,
+        },
+        body: typeof source === 'string' ? JSON.stringify({ url: source }) : source,
+      }),
+    status: (id: string) => fetchJson<ImportStatus>(`/story-imports/${id}`, { cache: 'no-store' }),
+    retry: (id: string) => fetchJson<ImportStatus>(`/story-imports/${id}/retry`, { method: 'POST' }),
+    cancel: (id: string) => fetchJson<ImportStatus>(`/story-imports/${id}`, { method: 'DELETE' }),
+  },
   plaza: {
     list: (q = '', offset = 0, limit = 20) => {
       const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
@@ -525,6 +543,8 @@ export const api = {
 
   // Games
   games: {
+    priorChapters: (gameId: number, signal?: AbortSignal) =>
+      fetchJson<PriorChapter[]>(`/games/${gameId}/prior-chapters`, { cache: 'no-store', signal }),
     list: () =>
       fetchJson<GameListItem[]>('/games'),
     create: (data: { player_name: string; life_vision?: string; character_settings?: CharacterSettings; language?: string; constraint_level?: string }) =>

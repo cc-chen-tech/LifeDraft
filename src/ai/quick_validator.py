@@ -286,6 +286,7 @@ class QuickValidator:
         available_people: Optional[List[str]] = None,
         required_people: Optional[List[str]] = None,
         language: str = "zh",
+        perspective: str = "third",
     ) -> QuickValidationResult:
         """
         Perform quick validation on story text.
@@ -350,10 +351,11 @@ class QuickValidator:
             warnings.extend(cast_drift_warnings)
 
         # 3. 检查人称一致性
-        perspective_issues = self._check_perspective_consistency(
-            story_text, language, available_people, warnings=warnings
-        )
-        issues.extend(perspective_issues)
+        if perspective != "first":
+            perspective_issues = self._check_perspective_consistency(
+                story_text, language, available_people, warnings=warnings
+            )
+            issues.extend(perspective_issues)
 
         # 4. 检查时代一致性，包括现代设定被漂移成古代叙事的反向错误。
         era_context = self.extract_era_context(character_settings)
@@ -1351,6 +1353,7 @@ def quick_validate_story(
     available_people: Optional[List[str]] = None,
     required_people: Optional[List[str]] = None,
     language: str = "zh",
+    perspective: str = "third",
 ) -> QuickValidationResult:
     """
     Convenience function for quick story validation.
@@ -1371,4 +1374,5 @@ def quick_validate_story(
         available_people=available_people,
         required_people=required_people,
         language=language,
+        perspective=perspective,
     )

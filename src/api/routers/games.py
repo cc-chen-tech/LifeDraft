@@ -41,7 +41,7 @@ from src.api.services.session_service import (
     bind_cold_session, require_confirmed_session, session_service,
 )
 from src.api.session_store import GameLoopSession, session_store
-from src.database.models import Game, GameState, SessionLocal
+from src.database.models import Game, GameState, SessionLocal, StoryArchive
 from src.database.state_repository import StaleGameState, StateRepository
 from src.database.game_repository import game_chapter_length
 from src.game.daily_chapter_length import DailyChapterLength, daily_chapter_length
@@ -333,7 +333,32 @@ async def _activate_loaded_game(game_id: int, user_id: int, owner: GameLoopSessi
     if not active:
         await asyncio.to_thread(session_store.remove_if_current, owner, loop)
         raise HTTPException(status_code=404, detail="Game not found or not owned by user")
+    if getattr(loop.get_state(), "prior_narrative", None):
+        from src.services.story_import.jobs import enqueue_artwork
+
+        await asyncio.to_thread(enqueue_artwork, game_id, user_id, loop.get_state())
     return response
+
+
+class PriorChapter(BaseModel):
+    title: str
+    event_description: str
+    summary: str
+    week: int
+    round: int
+
+
+@router.get("/{game_id}/prior-chapters")
+def prior_chapters(game_id: int, user_id: int = Depends(get_current_user)) -> list[PriorChapter]:
+    from src.services.story_import.archive import readable_chapters
+
+    with SessionLocal() as db:
+        archive = db.query(StoryArchive).join(Game).filter(
+            Game.game_id == game_id, Game.user_id == user_id,
+        ).one_or_none()
+        if not archive:
+            raise HTTPException(404, "没有找到该故事的历史章节。")
+        return [PriorChapter.model_validate(entry) for entry in readable_chapters(archive)]
 
 
 @router.get("/{game_id}/choice-snapshot", response_model=GameStateResponse)

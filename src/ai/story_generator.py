@@ -1175,6 +1175,16 @@ class StoryGenerator:
         # Step 1: Generate story text (with optional streaming)
         novelist = "story_chapter" if narrative_budget is not None and narrative_budget.listening else "story_novelist"
         sys_prompt = get_system_prompt(novelist, language)
+        from src.game.prior_narrative import perspective_of
+
+        perspective = perspective_of(player_state)
+        if perspective != "third":
+            person = "第一人称" if perspective == "first" else "第二人称"
+            sys_prompt = sys_prompt.replace("第三人称", person).replace("third-person", f"{perspective}-person")
+            sys_prompt += (
+                f"\n延续原作，旁白使用{person}，以此人称要求为准。"
+                if language == "zh" else f"\nKeep the original {perspective}-person narration throughout."
+            )
         # A valid action can have conditions even before the other person
         # agrees. Use the same accepted day as the reviewer, including in fast
         # mode where only the writer sees the terms.
@@ -1246,6 +1256,7 @@ class StoryGenerator:
                 available_people=available_people_names,
                 required_people=required_people_names,
                 language=language,
+                **({"perspective": perspective} if perspective != "third" else {}),
             )
             opening_issues = validate_daily_first_opening(
                 candidate,
@@ -1437,6 +1448,7 @@ class StoryGenerator:
             timeline = player_state.get("timeline")
             return bool(
                 self._soft_narrative_lengths
+                and not player_state.get("prior_narrative")
                 and provider_requests_used > 0
                 and (_hard_findings(last_findings) or last_hard_rejection)
                 and isinstance(timeline, dict)
@@ -2264,6 +2276,7 @@ class StoryGenerator:
                 if self._harness_enabled and self._validation_pipeline:
                     diagnostic_context = {
                         "diagnostic_attempt": provider_requests_used,
+                        "perspective": perspective,
                         "daily_mode": daily_mode,
                         "character_settings": character_settings,
                         "available_people": available_people_names,

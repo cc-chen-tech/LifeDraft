@@ -426,6 +426,8 @@ def validate_daily_first_opening(
             )
         return issues
 
+    if player_state.get("prior_narrative"):
+        return issues
     protagonist = resolve_protagonist_name(player_state, character_settings, None)
     if protagonist and protagonist not in first:
         issues.append("daily_opening_missing_protagonist")

@@ -49,6 +49,9 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
     """
     from src.ai.narrative_perspective import ZH_FIRST_PERSON_ACTION, without_attributed_speech
 
+    if context.get("perspective") == "first":
+        return True, "", {}
+
     first_person_count = 0
     narrative = without_attributed_speech(story_text, context.get("available_people"))
     sentences = re.split(r"[。！？\r\n]", narrative)

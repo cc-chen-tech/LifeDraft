@@ -365,7 +365,7 @@ def test_model_smoke_run_includes_story_origin_in_release_report(monkeypatch, tm
     monkeypatch.setattr(
         model_smoke, "_configure_safe_logging", lambda _path: SimpleNamespace(events=[])
     )
-    for name in ("_run_text_checks", "_run_image_check", "_run_tts_check", "_run_projection_check", "_run_daily_opening_check"):
+    for name in ("_run_text_checks", "_run_image_check", "_run_tts_check", "_run_projection_check", "_run_daily_opening_check", "_run_story_import_check"):
         details = {"delivery_mode": "model", "option_source": "model", "persisted": True} if name == "_run_daily_opening_check" else {}
         monkeypatch.setattr(model_smoke, name, lambda *_args, result=details: result)
     origin_checks = []
@@ -386,6 +386,7 @@ def test_model_smoke_run_includes_story_origin_in_release_report(monkeypatch, tm
     assert origin["details"] == {"provider_calls": 1, "constraints_matched": True}
     assert origin_checks == [fake_text_generator]
     assert any(check["name"] == "daily_opening_delivery" and check["outcome"] == "passed" for check in report["checks"])
+    assert any(check["name"] == "story_import_continuation" and check["outcome"] == "passed" for check in report["checks"])
 
 
 def test_model_smoke_writes_provider_events_as_jsonl(tmp_path):

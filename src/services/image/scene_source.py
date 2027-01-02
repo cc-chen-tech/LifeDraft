@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from src.database.models import Game, GameState, SceneImage
+from src.database.models import Game, GameState, SceneImage, StoryArchive
 from src.database.state_repository import StateRepository
 from src.game.daily_timeline import is_daily_timeline
 from src.game.pending_weekly_scene import pending_weekly_scene, weekly_scene_slot
@@ -17,6 +17,7 @@ from src.game.story_scene_version import scene_version_key, story_text, weekly_r
 from src.services.image import ImageServiceError
 from src.services.image.ownership import delete_unreferenced_file
 from src.services.image_storage import ImageStorageService
+from src.services.story_import.archive import ARCHIVE_WEEK, readable_chapters
 
 
 class SceneVersionConflict(ImageServiceError):
@@ -43,7 +44,13 @@ def saved_scene_state(db: Session, game_id: int, *, lock: bool = False) -> dict[
     )
     from src.database.weekly_scene_history import recover_weekly_art
 
-    return recover_weekly_art(db, game_id, data) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    saved = recover_weekly_art(db, game_id, data)
+    if saved.get("prior_narrative"):
+        # Chapters remain deferred until a pre-calendar scene is actually requested.
+        return {**saved, "_scene_archive": db.get(StoryArchive, game_id)}
+    return saved
 
 
 @dataclass(frozen=True)
@@ -204,6 +211,15 @@ def scene_source(
     history: Optional[dict[tuple[int, int], dict[str, Any]]] = None,
 ) -> SceneSource:
     from src.game.weekly_records import weekly_draft_scene_key
+
+    if week == ARCHIVE_WEEK:
+        archive = state.get("_scene_archive")
+        if isinstance(archive, StoryArchive) and number >= 0:
+            chapters = readable_chapters(archive)
+            if number < len(chapters):
+                record = chapters[number]
+                return SceneSource(scene_version_key(record, None), False, story_text=record["event_description"])
+        return SceneSource(allow_legacy=False)
 
     version = (state.get("scene_versions") or {}).get(f"{week}:{number}")
     current = state.get("current_event_data")

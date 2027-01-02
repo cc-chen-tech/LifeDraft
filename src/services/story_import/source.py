@@ -1,0 +1,169 @@
+"""Bounded source chapters. Nothing here calls a model or writes to a game."""
+
+import json
+import re
+import subprocess  # nosec B404
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pypdf
+
+MAX_BYTES = 10 * 1024 * 1024
+MAX_CHAPTERS = 120
+MAX_CHARS = 300_000
+MAX_PAGES = 500
+TOO_LONG = "一次最多读取 120 章、30 万字或 500 页，请缩小范围后再试。"
+NO_TEXT = "无法读全正文，请上传含可复制文字的 PDF。"
+INCOMPLETE = "无法确认章节完整，请换用能读全前文的章节链接，或上传包含前文的 PDF。"
+
+
+class ImportProblem(ValueError):
+    """Only fixed, safe-to-display error messages belong here."""
+
+
+@dataclass(frozen=True)
+class Chapter:
+    title: str
+    text: str
+
+
+_NUMBER = r"[0-9零〇一二两三四五六七八九十百千]+"
+_HEADING = re.compile(
+    rf"^(?:第\s*({_NUMBER})\s*[章节回]|chapter\s+(\d+)\b|序[章言幕]?|楔子|引子|prologue\b)",
+    re.I,
+)
+
+
+def chapter_number(title: str) -> int | None:
+    match = _HEADING.match(title.strip())
+    if not match:
+        return None
+    digits = match.group(1) or match.group(2)
+    if not digits:
+        return 0
+    if digits.isdigit():
+        return int(digits)
+    total = value = 0
+    for char in digits.replace("两", "二").replace("〇", "零"):
+        if char in "十百千":
+            total += (value or 1) * {"十": 10, "百": 100, "千": 1000}[char]
+            value = 0
+        else:
+            value = value * 10 + "零一二三四五六七八九".index(char)
+    return total + value
+
+
+def validate_chapters(chapters: list[Chapter]) -> list[Chapter]:
+    if not chapters or not any(c.text.strip() for c in chapters):
+        raise ImportProblem(NO_TEXT)
+    if len(chapters) > MAX_CHAPTERS or sum(len(c.text) for c in chapters) > MAX_CHARS:
+        raise ImportProblem(TOO_LONG)
+    seen: set[str] = set()
+    last = None
+    for chapter in chapters:
+        body = re.sub(r"\s", "", chapter.text)
+        number = chapter_number(chapter.title)
+        if (
+            not body
+            or body in seen
+            or "\x00" in body
+            or body.count("�") > len(body) / 100
+            or (number is not None and last is not None and number != last + 1)
+        ):
+            raise ImportProblem(INCOMPLETE)
+        last = number
+        seen.add(body)
+    return chapters
+
+
+def _prose(lines: list[str]) -> str:
+    paragraphs: list[str] = []
+    for line in lines:
+        if not line:
+            if paragraphs and paragraphs[-1]:
+                paragraphs.append("")
+        elif (
+            not paragraphs
+            or not paragraphs[-1]
+            or re.search(r'[。？！!?…」”】."]$', paragraphs[-1])
+        ):
+            paragraphs.append(line)
+        else:
+            sep = " " if paragraphs[-1][-1].isascii() and line[0].isascii() else ""
+            paragraphs[-1] += sep + line
+    return "\n\n".join(p for p in paragraphs if p)
+
+
+_PAGE = re.compile(
+    r"(?:第\s*\d+\s*页|[-—]\s*\d+\s*[-—]|(?:.*\s)?\d+\s*/\s*\d+|Page\s+\d+(?: of \d+)?)$", re.I
+)
+
+
+def pdf_chapters(pages: list[str]) -> list[Chapter]:
+    lines: list[str] = []
+    for i, page in enumerate(pages, 1):
+        if not page.strip():
+            continue
+        rows = [line.strip() for line in page.strip().splitlines()]
+        for pos in (0, -1):
+            if rows and (_PAGE.fullmatch(rows[pos]) or (len(rows) > 1 and rows[pos] == str(i))):
+                rows.pop(pos)
+        if not any(rows):
+            continue
+        lines.extend(rows)
+    chapters: list[Chapter] = []
+    title = ""
+    body: list[str] = []
+    for position, line in enumerate(lines):
+        match = _HEADING.match(line)
+        if match and len(line) <= 90 and not re.search(r"[。！？；，]", line):
+            if title or any(body):
+                chapters.append(Chapter(title or "开篇", _prose(body)))
+            title, body = line, []
+        elif (
+            title
+            and not body
+            and _HEADING.fullmatch(title)
+            and 0 < len(line) <= 15
+            and position + 1 < len(lines)
+            and not _HEADING.match(lines[position + 1])
+            and not re.search(r"[。！？；，：“”.,!?\d]", line)
+        ):
+            title += " " + line
+        else:
+            body.append(line)
+    if title or body:
+        chapters.append(Chapter(title or "开篇", _prose(body)))
+    return validate_chapters(chapters)
+
+
+def read_pdf(raw: bytes) -> list[Chapter]:
+    if len(raw) > MAX_BYTES or not raw.startswith(b"%PDF-"):
+        raise ImportProblem("请上传不超过 10 MB 的 PDF 文件。")
+    try:
+        # Absolute interpreter and trusted reader. Uploaded bytes travel only on stdin.
+        result = subprocess.run(  # nosec B603
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("pdf_worker.py")),
+                str(Path(pypdf.__file__).resolve().parent.parent),
+                str(MAX_PAGES),
+                str(MAX_CHARS),
+            ],
+            input=raw,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+            env={},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ImportProblem("PDF 读取超时，请换用较小的文字版 PDF。") from None
+    if result.returncode == 2:
+        raise ImportProblem("请上传未加密的 PDF。")
+    if result.returncode == 3:
+        raise ImportProblem(TOO_LONG)
+    if result.returncode:
+        raise ImportProblem(NO_TEXT)
+    return pdf_chapters(json.loads(result.stdout))

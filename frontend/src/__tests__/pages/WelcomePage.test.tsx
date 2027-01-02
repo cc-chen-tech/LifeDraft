@@ -10,6 +10,7 @@ import { useUserStore } from '@/stores/useUserStore';
 import { useGameStore } from '@/stores/useGameStore';
 import { spyOnStoreMethods } from '@/__tests__/helpers/store-spy';
 import * as utils from '@/lib/utils';
+import { api } from '@/lib/api';
 
 // Mock useRouter
 const mockPush = jest.fn();
@@ -70,6 +71,80 @@ describe('WelcomePage', () => {
   afterEach(() => {
     userSpy.restore();
     gameSpy.restore();
+    jest.restoreAllMocks();
+  });
+
+  describe('会员导入故事', () => {
+    const job = { job_id: "a".repeat(32), status: "reading", game_id: null, message: "", retryable: false };
+    const entry = () => screen.getByRole("button", { name: "导入故事 会员功能" });
+    function member(available = true) {
+      useUserStore.setState({ isAuthenticated: true, user: { user_id: 6, display_name: "禾", public_id: "READER01" } });
+      userSpy.spies.fetchMe.mockResolvedValue(undefined);
+      jest.spyOn(api.storyImports, "access").mockResolvedValue({ available, job: null });
+    }
+
+    it("keeps the ordinary entry, prompts login for guests and never asks for a source", async () => {
+      render(<WelcomePage />);
+      expect(screen.getByRole("heading", { name: "开始新故事" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "新游戏" })).toBeInTheDocument();
+      await userEvent.click(entry());
+      expect(await screen.findByLabelText("关闭认证面板")).toBeInTheDocument();
+      expect(screen.queryByLabelText("章节链接")).toBeNull();
+    });
+
+    it("does not expose an input to an account without permission", async () => {
+      member(false);
+      render(<WelcomePage />);
+      await userEvent.click(entry());
+      expect(await screen.findByText(/暂未开通/)).toBeInTheDocument();
+      expect(screen.queryByLabelText("章节链接")).toBeNull();
+      expect(document.querySelector('input[type=file]')).toBeNull();
+    });
+
+    it("delivers a link without resetting a draft or routing through character creation", async () => {
+      member();
+      const start = jest.spyOn(api.storyImports, "start").mockResolvedValue(job);
+      jest.spyOn(api.storyImports, "status").mockResolvedValue({ ...job, status: "completed", game_id: 42 });
+      render(<WelcomePage />);
+      const user = userEvent.setup();
+      await user.click(entry());
+      await user.type(await screen.findByLabelText("章节链接"), "https://books.example/12");
+      await user.click(screen.getByRole("button", { name: "开始续写" }));
+      expect(start).toHaveBeenCalledWith("https://books.example/12", expect.stringMatching(/^[a-f0-9]{32}$/));
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/play"), {timeout: 3500});
+      expect(gameSpy.spies.loadGameState).toHaveBeenCalledWith(42);
+      expect(gameSpy.spies.setGameSession).toHaveBeenCalledWith(42, "session_42");
+      expect(gameSpy.spies.resetCreation).not.toHaveBeenCalled();
+    });
+
+    it("lets the reader start again when a background job expires", async () => {
+      member();
+      jest.mocked(api.storyImports.access).mockResolvedValue({available: true, job});
+      jest.spyOn(api.storyImports, "status").mockRejectedValue(Object.assign(
+        new Error("导入记录不存在或已过期。"), {status: 404},
+      ));
+      render(<WelcomePage />);
+      await userEvent.click(entry());
+      expect(await screen.findByText("导入记录不存在或已过期。", {}, {timeout: 3500})).toBeInTheDocument();
+      expect(screen.getByLabelText("章节链接")).toBeInTheDocument();
+    });
+
+    it("submits PDF bytes and shows source errors without creating a story", async () => {
+      member();
+      const start = jest.spyOn(api.storyImports, "start").mockResolvedValue({
+        ...job, status: "failed", message: "请上传文字版 PDF。",
+      });
+      render(<WelcomePage />);
+      const user = userEvent.setup();
+      await user.click(entry());
+      await user.click(await screen.findByRole("button", { name: "上传 PDF" }));
+      const file = new File(["%PDF-1.7"], "回水渡.pdf", {type: "application/pdf"});
+      await user.upload(screen.getByLabelText("选择 PDF 文件"), file);
+      await user.click(screen.getByRole("button", { name: "开始续写" }));
+      expect(start).toHaveBeenCalledWith(file, expect.any(String));
+      expect(await screen.findByText("请上传文字版 PDF。")).toBeInTheDocument();
+      expect(mockPush).not.toHaveBeenCalled();
+    });
   });
 
   describe('Page rendering', () => {

@@ -1330,6 +1330,8 @@ def build_daily_story_mode_constraint(
     prior_record: str = "",
 ) -> str:
     """Build daily-only continuity and personalized first-opening constraints."""
+    from src.game.prior_narrative import prior_context as backstory, perspective_of
+
     timeline = _daily_prompt_timeline(player_state)
     if not timeline:
         return ""
@@ -1432,6 +1434,10 @@ def build_daily_story_mode_constraint(
 
         life_vision = sanitize_persisted_life_vision(life_vision)
 
+    background = backstory(player_state.get("prior_narrative"), day_index, language)
+    perspective = perspective_of(player_state)
+    if background:
+        prior_context = background + "\n" + prior_context
     if language == "zh":
         first_day = ""
         narration = "用第三人称写出选择带来的影响。" if continued else "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
@@ -1493,6 +1499,10 @@ def build_daily_story_mode_constraint(
                         "线索到手后要用它办事。别再以多查一处、又约一次或坐等消息代替结果。"
                         "不要用反复收放物件、复述刚才的对话凑字，也不要替玩家拍板下一次取舍。"
                     )
+        if background:
+            first_day = ""
+            person = {"first": "第一人称", "second": "第二人称", "third": "第三人称"}[perspective]
+            narration = narration.replace("第三人称", person).replace("，勿将选项里的“我”照搬进旁白", "")
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
@@ -1540,6 +1550,9 @@ def build_daily_story_mode_constraint(
             "Leave a new decision made possible by today's outcome that still matters tomorrow. "
             "Do not write tomorrow or repeat a decision."
         )
+    if background:
+        first_day_en = ""
+        narration = narration.replace("third", perspective)
     today = f"{date} (day {day_number})" if date else f"day {day_number}"
     return f"""
 

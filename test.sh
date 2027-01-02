@@ -437,6 +437,9 @@ run_mypy() {
         src/services/story_tts_provider.py
         src/services/story_voice_reading.py
         src/services/story_sleep.py
+        src/services/story_import
+        src/api/routers/story_imports.py
+        src/game/prior_narrative.py
         src/services/story_cast.py
         src/services/story_cast_render.py
         src/services/story_dialogue.py
@@ -675,6 +678,17 @@ run_e2e_browser_impl() {
         return $init_result
     fi
 
+    # A fresh member lives only in this run's disposable database. Use the
+    # real allowlist, cookie login and ownership checks in the browser test.
+    local import_account
+    import_account=$(DATABASE_URL="$LOCAL_E2E_DB_URL" python -c '
+from src.database.user_manager import UserManager
+user, login = UserManager().create_user("原稿读者")
+print(f"{user.public_id}:{login}")
+') || return 1
+    import_account="${import_account##*$'\n'}"
+    export E2E_IMPORT_LOGIN="${import_account#*:}"
+
     cd "$PROJECT_DIR/frontend"
     export PYTHON="$(command -v python)"
     # 本地默认使用 Playwright 自带 Chromium，避免系统 Chrome 与 --no-sandbox 的组合引发启动崩溃
@@ -704,6 +718,7 @@ run_e2e_browser_impl() {
     # Deterministic prose does not cover optional entity and scene analysis.
     # Keep both text providers offline here. Real model smoke starts separately.
     OPENAI_API_KEY='' SCENE_ANALYZER_API_KEY='' \
+    STORY_IMPORT_MEMBER_PUBLIC_IDS="${import_account%%:*}" \
     JWT_SECRET="${JWT_SECRET:-e2e-test-secret}" \
     API_HOST=127.0.0.1 API_PORT="$E2E_BACKEND_PORT" \
     E2E_BACKEND_HOST=127.0.0.1 E2E_BACKEND_PORT="$E2E_BACKEND_PORT" \

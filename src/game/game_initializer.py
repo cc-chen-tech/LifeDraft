@@ -51,6 +51,41 @@ class GameInitializer:
         Raises:
             ValueError: If required settings are missing
         """
+        initial_state = self.build_initial_state(character_settings, player_name, life_vision)
+        style_id = initial_state.get("narrative_style_id")
+        constraint_level = initial_state["constraint_level"]
+
+        # Save the initial game state to database
+        if self.game_db:
+            game_id = self.game_db.create_game(
+                language=self.language,
+                initial_state=initial_state,
+                user_id=user_id,
+                narrative_style_id=style_id,
+                constraint_level=constraint_level,
+            )
+            logger.info(
+                f"Created new game: game_id={game_id}, player={player_name}, user_id={user_id}, "
+                f"constraint_level={constraint_level}"
+            )
+        else:
+            # If no database, generate a fake ID
+            import time
+
+            game_id = int(time.time() * 1000) % 1000000
+            logger.warning(f"No database provided, using temporary game_id={game_id}")
+
+        # Create GameLoop and load the state
+        game_loop = GameLoop(language=self.language, quality_level=constraint_level)
+        game_loop.game_id = game_id
+        game_loop.load_game(initial_state)
+
+        return game_loop, game_id
+
+    def build_initial_state(
+        self, character_settings: Dict[str, Any], player_name: str, life_vision: str,
+    ) -> Dict[str, Any]:
+        """Build the canonical state without creating a visible save or starting a session."""
         if not character_settings:
             raise ValueError("character_settings is required")
         if not player_name:
@@ -148,32 +183,7 @@ class GameInitializer:
         if style_id:
             initial_state["narrative_style_id"] = style_id
 
-        # Save the initial game state to database
-        if self.game_db:
-            game_id = self.game_db.create_game(
-                language=self.language,
-                initial_state=initial_state,
-                user_id=user_id,
-                narrative_style_id=style_id,
-                constraint_level=constraint_level,
-            )
-            logger.info(
-                f"Created new game: game_id={game_id}, player={player_name}, user_id={user_id}, "
-                f"constraint_level={constraint_level}"
-            )
-        else:
-            # If no database, generate a fake ID
-            import time
-
-            game_id = int(time.time() * 1000) % 1000000
-            logger.warning(f"No database provided, using temporary game_id={game_id}")
-
-        # Create GameLoop and load the state
-        game_loop = GameLoop(language=self.language, quality_level=constraint_level)
-        game_loop.game_id = game_id
-        game_loop.load_game(initial_state)
-
-        return game_loop, game_id
+        return initial_state
 
     @staticmethod
     def _normalize_daily_start_date(

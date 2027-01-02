@@ -46,6 +46,10 @@ if [ ! -f ".env" ]; then
 fi
 
 # 构建镜像
+# Git replaces a single-file bind mount on checkout. Recreate the proxy
+# when its configuration changes so the new upload route is actually active.
+STORY_NGINX_CONFIG_REVISION="$(git hash-object nginx/ecs-nginx.conf)"
+export STORY_NGINX_CONFIG_REVISION
 echo "Building Docker images..."
 docker compose -p "${COMPOSE_PROJECT}" -f docker-compose.ecs.yml build
 
@@ -80,6 +84,9 @@ fi
 # 检查服务状态
 echo "Checking service status..."
 docker compose -p "${COMPOSE_PROJECT}" -f docker-compose.ecs.yml ps
+docker compose -p "${COMPOSE_PROJECT}" -f docker-compose.ecs.yml exec -T nginx cat /etc/nginx/nginx.conf \
+    | cmp nginx/ecs-nginx.conf -
+echo "Running Nginx config matches release."
 
 # 检查本机 API，公开地址由 GitHub Actions 的后续 Smoke test 验证
 echo "Performing local API health check..."

@@ -1,0 +1,317 @@
+"""Source boundaries use real HTML and PDF bytes. No network or AI here."""
+
+from io import BytesIO
+from socket import AF_INET, SOCK_STREAM
+
+import pytest
+
+
+def pdf_bytes(*pages):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    pdf = PdfWriter()
+    for lines in pages:
+        page = pdf.add_blank_page(width=500, height=700)
+        if lines is None:
+            continue
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): pdf._add_object(font)})}
+        )
+        content = DecodedStreamObject()
+        content.set_data(
+            (
+                "BT /F1 12 Tf 50 650 Td 18 TL "
+                + " ".join(f"({line}) Tj T*" for line in lines)
+                + " ET"
+            ).encode()
+        )
+        page[NameObject("/Contents")] = pdf._add_object(content)
+    buffer = BytesIO()
+    pdf.write(buffer)
+    return buffer.getvalue()
+
+
+def test_pdf_reads_real_pages_through_incomplete_last_sentence_not_page_number():
+    from src.services.story_import.source import read_pdf
+
+    raw = pdf_bytes(
+        ["The Pier 1 / 2", "Chapter 1 The last boat", "I gave her the four coins."],
+        ["The Pier 2 / 2", "Chapter 2 The bell", 'She whispered: "If they ask,'],
+        None,
+    )
+    chapters = read_pdf(raw)
+    assert len(chapters) == 2
+    assert chapters[0].text == "I gave her the four coins."
+    assert chapters[-1].text == 'She whispered: "If they ask,'
+    assert chapters[-1].title == "Chapter 2 The bell"
+
+
+def test_pdf_chinese_wrap_titles_and_footers_do_not_drop_content():
+    from src.services.story_import.source import pdf_chapters
+
+    chapters = pdf_chapters(
+        [
+            "回水渡 未完稿 01 / 02\n第一章\n最后一班\n父亲失踪的第七年，镇上要拆回水\n渡了。\n我一直没走。",
+            "回水渡 未完稿 02 / 02\n第二章 缺角\n他问：“明早八点要是有人来收钥匙，\n第 2 页",
+            "",
+        ]
+    )
+    assert [c.title for c in chapters] == ["第一章 最后一班", "第二章 缺角"]
+    assert chapters[0].text == "父亲失踪的第七年，镇上要拆回水渡了。\n\n我一直没走。"
+    assert chapters[1].text == "他问：“明早八点要是有人来收钥匙，"
+
+
+def test_unheaded_pdf_keeps_first_and_last_line_including_numbers():
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(["父亲说，只要你敲响三次，我就会回来。\n我的票号是", "0428"])
+    assert one.text.startswith("父亲说")
+    assert one.text.endswith("0428")
+
+
+def test_footer_only_last_page_and_short_unfinished_line_are_not_a_title():
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(["第一章\n我走到渡口", "第 2 页"])
+    assert one.title == "第一章"
+    assert one.text == "我走到渡口"
+
+
+def test_index_prefix_and_sequential_page_numbers_are_not_story_text():
+    from src.services.story_import.source import pdf_chapters
+
+    (one,) = pdf_chapters(["第一章 缓缓开门\n他把书放回抽屉。\n1", "我一直没走。\n2"])
+    assert one.text == "他把书放回抽屉。\n\n我一直没走。"
+
+
+@pytest.mark.parametrize(
+    "bad", [b"hello", b"%PDF-1.4 fake", b"%PDF-1.4" + b"x" * (10 * 1024 * 1024)]
+)
+def test_damaged_or_oversized_pdf_never_becomes_a_story(bad):
+    from src.services.story_import.source import ImportProblem, read_pdf
+
+    with pytest.raises(ImportProblem):
+        read_pdf(bad)
+
+
+def test_image_only_pdf_is_not_silently_accepted():
+    from src.services.story_import.source import ImportProblem, read_pdf
+
+    with pytest.raises(ImportProblem, match="文字"):
+        read_pdf(pdf_bytes(None))
+
+
+HOST = "https://books.example"
+TITLES = ["序章", "第一章 最后一班", "第二章 缺角", "第三章 回铃"]
+
+
+def page(n, body, links="", book="回水渡"):
+    return (
+        f'<html><head><meta property="og:novel:book_name" content="{book}"></head>'
+        f'<body><h1>{TITLES[n]}</h1><div id="content"><p>{body}</p>'
+        '<script>坏数据</script><aside>评论</aside><div class="recommend">预告</div></div>'
+        f"<nav>{links}</nav></body></html>"
+    )
+
+
+def read(pages, path, calls=None):
+    from src.services.story_import.web import read_web
+
+    def retrieve(url):
+        assert url.startswith(HOST + "/")
+        path = url[len(HOST) :]
+        if calls is not None:
+            calls.append(path)
+        return pages[path]
+
+    return read_web(HOST + path, retrieve=retrieve)
+
+
+def test_link_walks_previous_chapters_including_prologue_never_follows_next_chapter():
+    calls = []
+    chapters = read(
+        {
+            "/a/c": page(2, "两声铃。", '<a href="b">上一章</a><a href="d">下一章</a>'),
+            "/a/b": page(1, "四枚硬币。", '<a rel="prev" href="a">上一章</a>'),
+            "/a/a": page(0, "很久以前。"),
+        },
+        "/a/c",
+        calls,
+    )
+    assert [c.text for c in chapters] == ["很久以前。", "四枚硬币。", "两声铃。"]
+    assert calls == ["/a/c", "/a/b", "/a/a"]
+
+
+def test_paginated_target_and_prior_chapters_are_complete_and_ordered():
+    pages = {
+        "/a/b": page(1, "旧约。", '<a href="b_2">下一页</a>'),
+        "/a/b_2": page(1, "买票。", '<a href="b">上一页</a><a href="c">下一章</a>'),
+        "/a/c": page(2, "缺角。", '<a href="b">上一章</a><a href="c_2">下一页</a>'),
+        "/a/c_2": page(2, "手指。", '<a href="c">上一页</a><a href="c_3">下一页</a>'),
+        "/a/c_3": page(2, "铃声。", '<a href="c_2">上一页</a><a href="d">下一章</a>'),
+    }
+    chapters = read(pages, "/a/c_2")
+    assert [c.text for c in chapters] == ["旧约。\n\n买票。", "缺角。\n\n手指。\n\n铃声。"]
+
+
+def test_directory_only_reverse_order_stops_at_target_even_when_later_chapters_exist():
+    calls = []
+    pages = {
+        "/a/b": page(1, "四枚硬币。"),
+        "/a/c": page(2, "两声铃。", '<a href="./">目录</a>'),
+        "/a/": '<ol><li><a href="d">第三章 剧透</a></li><li><a href="c">第二章 缺角</a></li>'
+        '<li><a href="b">第一章 最后一班</a></li></ol>',
+    }
+    assert [c.text for c in read(pages, "/a/c", calls)] == ["四枚硬币。", "两声铃。"]
+    assert calls == ["/a/c", "/a/", "/a/b"]
+
+
+def test_first_chapter_excludes_adjacent_article_and_embedded_controls():
+    (one,) = read(
+        {
+            "/story/1": "<h1>Chapter 1</h1><article><p>Hello!</p><nav>Next</nav>"
+            "<p>Goodbye.</p></article><article><h2>Chapter 2</h2>Future</article>"
+        },
+        "/story/1",
+    )
+    assert one.text == "Hello!\n\nGoodbye."
+
+
+def test_mobile_chapter_headings_ignore_embedded_buttons_and_stop_at_story_body():
+    from src.services.story_import.web import read_web
+
+    pages = {
+        "/v2": '<title>渡口·第二回</title><h1><span><b>第二回 归来</b></span><a href="/note">注释</a></h1>'
+        '<div class="contson"><p>阿禾把书放下。</p><p>周叔来了。</p></div>'
+        '<a href="/v1">上一章</a><a href="/index">目录</a><a href="/v3">下一章</a>',
+        "/v1": '<h1>第一回 交班</h1><div class="contson"><p>船停了。</p></div><a href="/index">目录</a>',
+        "/index": '<a href="/v1">第一回 交班</a><a href="/v2">第二回 归来</a>',
+    }
+    result = read_web(HOST + "/v2", retrieve=lambda url: pages[url[len(HOST) :]].encode())
+    assert [c.title for c in result] == ["第一回 交班", "第二回 归来"]
+    assert result[-1].text == "阿禾把书放下。\n\n周叔来了。"
+
+
+def test_shared_host_different_book_indices_are_not_concatenated():
+    from src.services.story_import.source import ImportProblem
+
+    with pytest.raises(ImportProblem):
+        read(
+            {
+                "/1": page(1, "另一本。", '<a href="z">目录</a>'),
+                "/2": page(2, "原书。", '<a href="1">上一章</a><a href="y">目录</a>'),
+            },
+            "/2",
+        )
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        {"/a/c": page(2, "第二个夜晚。")},
+        {"/a/c": page(2, "第二个夜晚。", '<a href="c">上一章</a>')},
+        {
+            "/a/c": page(2, "第二个夜晚。", '<a href="b">上一章</a>'),
+            "/a/b": page(1, "请登录后继续阅读"),
+        },
+        {
+            "/a/c": page(2, "第二个夜晚。", '<a href="b">上一章</a>'),
+            "/a/b": page(1, "买票。", book="另一本书"),
+        },
+        {
+            "/a/c": page(2, "第二个夜晚。", '<a href="b">上一章</a>'),
+            "/a/b": page(1, "第二个夜晚。"),
+        },
+        {"/a/c": page(3, "第三晚。", '<a href="b">上一章</a>'), "/a/b": page(1, "买票。")},
+        {"/a/c": page(2, "第二个夜晚。", '<a href="https://elsewhere.example/b">上一章</a>')},
+        {"/a/c": page(1, "第一页。", '<a href="bad">下一页</a>'), "/a/bad": page(2, "另一章。")},
+    ],
+)
+def test_missing_private_mixed_duplicate_or_looping_source_stops(pages):
+    from src.services.story_import.source import ImportProblem
+
+    with pytest.raises(ImportProblem):
+        read(pages, "/a/c")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://books.example/1",
+        "https://user@books.example/a",
+        "https://books.example:8443/1",
+        "https://127.0.0.1/a",
+        "file:///tmp/x",
+        "https://[::1]/",
+        "https://books.example\\@example.net/",
+        "https://localhost/1",
+    ],
+)
+def test_input_is_only_a_public_https_page(url):
+    from src.services.story_import.source import ImportProblem
+    from src.services.story_import.web import validate_url
+
+    with pytest.raises(ImportProblem):
+        validate_url(url)
+
+
+def test_mixed_nonpublic_resolution_fails_before_connection(monkeypatch):
+    from src.services.story_import import web
+    from src.services.story_import.source import ImportProblem
+
+    addresses = [(AF_INET, SOCK_STREAM, 6, "", (ip, 443)) for ip in ("93.184.216.34", "127.0.0.1")]
+    monkeypatch.setattr(web.socket, "getaddrinfo", lambda *a, **kw: addresses)
+    with pytest.raises(ImportProblem):
+        web.public_address("books.example")
+
+
+def test_site_enforces_robots_and_pins_https_peer_on_redirect(monkeypatch):
+    from urllib3.response import HTTPResponse
+
+    from src.services.story_import import fetch
+    from src.services.story_import.source import ImportProblem
+
+    seen = []
+
+    class Pool:
+        def __init__(self, peer, **kw):
+            assert peer == "93.184.216.34"
+            assert kw["server_hostname"] == kw["assert_hostname"] == "books.example"
+            assert kw["cert_reqs"] == "CERT_REQUIRED"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def urlopen(self, method, path, **kwargs):
+            seen.append(path)
+            assert kwargs["redirect"] is False
+            assert kwargs["headers"]["Host"] == "books.example"
+            if path == "/robots.txt":
+                return HTTPResponse(
+                    BytesIO(b"User-agent: *\nDisallow: /private\n"),
+                    status=200,
+                    preload_content=False,
+                )
+            location = "/private" if path == "/public" else "https://external.example/abc"
+            return HTTPResponse(
+                BytesIO(b""), status=302, headers={"Location": location}, preload_content=False
+            )
+
+    monkeypatch.setattr(fetch, "public_address", lambda host: "93.184.216.34")
+    monkeypatch.setattr(fetch.urllib3, "HTTPSConnectionPool", Pool)
+    site = fetch.Site("books.example")
+    for path in ("/private", "/public", "/redirect"):
+        with pytest.raises(ImportProblem):
+            site(HOST + path)
+    assert seen == ["/robots.txt", "/public", "/redirect"]

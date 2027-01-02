@@ -25,6 +25,7 @@ export interface SceneImageInfo {
 
 /** 历史轮次数据结构 */
 export interface RoundHistoryItem {
+  title?: string;
   unlocated?: boolean;
   week: number;
   round: number;
@@ -53,6 +54,7 @@ interface RoundHistoryDrawerProps {
   onCloseAutoFocus?: ComponentProps<typeof SheetContent>["onCloseAutoFocus"];
   /** 历史轮次数据 */
   roundHistory: RoundHistoryItem[];
+  historyStatus?: { failed: boolean; retry: () => void };
   /** 当前选中的轮次索引 */
   selectedIndex: number | null;
   /** 选择轮次回调 */
@@ -70,6 +72,7 @@ export function RoundHistoryDrawer({
   onOpenChange,
   onCloseAutoFocus,
   roundHistory,
+  historyStatus,
   selectedIndex,
   onSelect,
   onBackToCurrent,
@@ -87,7 +90,7 @@ export function RoundHistoryDrawer({
 
   const sortedWeeks = Object.keys(groupedByWeek)
     .map(Number)
-    .sort((a, b) => a - b);
+    .sort((a, b) => Number(!!groupedByWeek[b][0]?.title) - Number(!!groupedByWeek[a][0]?.title) || a - b);
 
   return (
     <Sheet modal open={open} onOpenChange={onOpenChange}>
@@ -134,7 +137,10 @@ export function RoundHistoryDrawer({
               </Button>
             )}
 
-            {sortedWeeks.length === 0 ? (
+            {historyStatus && (historyStatus.failed ? (
+              <Button variant="quiet" size="touch" onClick={historyStatus.retry}>前文加载失败，点此重试</Button>
+            ) : <p role="status" className="text-sm text-muted-foreground">正在加载前文…</p>)}
+            {sortedWeeks.length === 0 && !historyStatus ? (
               <p className="text-muted-foreground text-sm text-center py-8">
                 暂无历史记录
               </p>
@@ -146,7 +152,7 @@ export function RoundHistoryDrawer({
                     {/* 周标题 */}
                     <div className="flex items-center gap-2 border-b border-[var(--border-default)] py-3 text-sm font-medium text-muted-foreground">
                       <Calendar className="w-4 h-4" />
-                      {rounds[0]?.unlocated ? "日期未记录" : `第 ${week + 1} 周`}
+                      {rounds[0]?.title ? "往期章节" : rounds[0]?.unlocated ? "日期未记录" : `第 ${week + 1} 周`}
                       {rounds[0]?.date_info?.date_string && (
                         <span className="text-xs">
                           ({rounds[0].date_info.date_string})
@@ -156,11 +162,11 @@ export function RoundHistoryDrawer({
 
                     {/* 轮次列表 */}
                     {rounds.map((item) => {
-                      const roundName = item.unlocated
+                      const roundName = item.title || (item.unlocated
                         ? `往期故事 ${item.originalIndex + 1}`
                         : item.story_date
                         ? `${item.story_date} · 第 ${(item.day_index ?? item.round) + 1} 天`
-                        : ROUND_NAMES[item.round] || `第${item.round + 1}轮`;
+                        : ROUND_NAMES[item.round] || `第${item.round + 1}轮`);
                       const isSelected = selectedIndex === item.originalIndex;
                       const hasStory =
                         item.event_description || item.story_continuation;
@@ -172,7 +178,7 @@ export function RoundHistoryDrawer({
                         >
                           <button
                             data-slot="history-round-row"
-                            aria-label={item.unlocated || item.story_date
+                            aria-label={item.title || item.unlocated || item.story_date
                               ? `${roundName}：${hasStory ? "阅读正文" : "查看摘要"}`
                               : `第 ${item.week + 1} 周 ${roundName}：${hasStory ? "阅读正文" : "查看摘要"}`}
                             onClick={() => {
@@ -257,7 +263,7 @@ export function RoundHistoryDrawer({
         {/* 底部提示 */}
         <div className="border-t border-[var(--border-default)] p-4">
           <p className="text-xs text-muted-foreground text-center">
-            共 {roundHistory.length} {roundHistory.some((item) => item.story_date) ? "个故事日" : "轮历史记录"}
+            共 {roundHistory.length} {roundHistory.some((item) => item.title) ? "段故事" : roundHistory.some((item) => item.story_date) ? "个故事日" : "轮历史记录"}
           </p>
         </div>
       </SheetContent>

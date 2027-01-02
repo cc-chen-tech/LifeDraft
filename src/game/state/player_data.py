@@ -143,6 +143,8 @@ class PlayerDataMixin:
     # Player identity
     player_name: str = Field(default="", description="玩家名称")
     life_vision: str = Field(default="", description="人生愿景")
+    # The original chapters live once in the game archive, outside rewindable snapshots.
+    prior_narrative: Optional[Dict[str, str]] = None
 
     # Core attributes (0-100 scale)
     energy: int = Field(default=settings.INITIAL_ENERGY, ge=0, le=100)
@@ -433,6 +435,8 @@ class PlayerDataMixin:
 
         # model_dump is provided by BaseModel when used in the combined class
         data = strip_retired_wealth_keys(getattr(self, "model_dump")())
+        if data.get("prior_narrative") is None:
+            data.pop("prior_narrative", None)
         data["established_facts"] = sanitize_authoritative_fact_records(
             data.get("established_facts")
         )

@@ -274,6 +274,7 @@ export function usePlayGame() {
     showHistory,
     setShowHistory,
     roundHistory,
+    historyStatus,
     historyRoundIndex,
     isViewingHistory,
     historyDisplayText,
@@ -665,6 +666,7 @@ export function usePlayGame() {
 
   const history = {
     roundHistory,
+    historyStatus,
     historyRoundIndex,
     historyDisplayText,
     currentHistoryRound,
@@ -772,6 +774,7 @@ export function usePlayGame() {
     showHistory,
     setShowHistory,
     roundHistory,
+    historyStatus,
     historyRoundIndex,
     isViewingHistory,
     historyDisplayText,

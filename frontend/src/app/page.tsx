@@ -22,6 +22,7 @@ import {
 } from "@/components/story101";
 import { checkSessionOnNextFrame, useUserStore } from "@/stores/useUserStore";
 import { useGameStore } from "@/stores/useGameStore";
+import { StoryImportEntry } from "@/components/StoryImportEntry";
 import type { GameListItem } from "@/lib/types";
 import { useHydration } from "@/hooks/useHydration";
 import {
@@ -69,6 +70,8 @@ export default function WelcomePage() {
   const save = recent && recent.owner === userId ? recent.save : null;
 
   const [authMode, setAuthMode] = useState<AuthMode>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const loginToImport = useRef(false);
   const [displayName, setDisplayName] = useState("");
   const [privateId, setPrivateId] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -98,20 +101,23 @@ export default function WelcomePage() {
     };
   }, [authChecked, userId, fetchSavedGames, fetchPresets]);
 
-  const handleContinue = async () => {
-    if (!save || resuming) return;
+  const openGame = async (id: number, imported = false) => {
+    if (resuming) return;
     const request = ++resumeRequest.current;
     setResuming(true);
     setResumeFailed(false);
     try {
-      if (gameId !== save.game_id || !sessionId || !playerState) {
-        await loadGameState(save.game_id);
+      if (gameId !== id || !sessionId || !playerState) {
+        await loadGameState(id);
         if (request !== resumeRequest.current) return;
-        setGameSession(save.game_id, `session_${save.game_id}`);
+        setGameSession(id, `session_${id}`);
       }
       router.push("/play");
     } catch {
-      if (request === resumeRequest.current) setResumeFailed(true);
+      if (request === resumeRequest.current) {
+        if (imported) throw new Error("故事已保存，暂时没能打开，请重试。");
+        setResumeFailed(true);
+      }
     } finally {
       if (request === resumeRequest.current) setResuming(false);
     }
@@ -141,6 +147,8 @@ export default function WelcomePage() {
     try {
       await login(privateId.trim());
       setAuthMode(null);
+      if (loginToImport.current) setImportOpen(true);
+      loginToImport.current = false;
     } catch (err) {
       setError(String((err as Error).message || "登录失败，请检查密钥"));
     } finally {
@@ -186,7 +194,7 @@ export default function WelcomePage() {
               size="touch"
               className="w-full text-base"
               disabled={resuming}
-              onClick={handleContinue}
+              onClick={() => openGame(save.game_id)}
             >
               {resuming ? <Loader2 className="size-5 animate-spin" /> : <Play className="size-5" />}
               {resuming ? "正在打开" : "继续游戏"}
@@ -198,6 +206,7 @@ export default function WelcomePage() {
             <FeedbackNotice tone="danger">未能打开这个故事，请重试，或从“加载存档”选择其他故事。</FeedbackNotice>
           )}
 
+          <h2 className="mt-1 text-xs font-medium tracking-wider text-muted-foreground">开始新故事</h2>
           <Button
             variant={save ? "narrative" : "default"}
             size="touch"
@@ -222,6 +231,16 @@ export default function WelcomePage() {
               </>
             )}
           </Button>
+
+          <StoryImportEntry
+            key={userId ?? "guest"}
+            userId={userId}
+            verified={authChecked}
+            open={importOpen && userId != null}
+            onOpenChange={setImportOpen}
+            onLogin={() => { loginToImport.current = true; setAuthMode("login"); }}
+            onPlay={(id) => openGame(id, true)}
+          />
 
           <div className="mt-2 grid gap-1 sm:grid-cols-3">
             <Button variant="quiet" size="touch" className="w-full justify-start sm:justify-center" asChild>
@@ -289,6 +308,7 @@ export default function WelcomePage() {
         open={authMode !== null && !showPrivateId}
         onOpenChange={(open) => {
           if (!open) {
+            loginToImport.current = false;
             setAuthMode(null);
             setError("");
           }

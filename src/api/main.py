@@ -31,6 +31,7 @@ from src.api.routers import (
     plaza,
     presets,
     story,
+    story_imports,
     story_video,
     voice_reading,
 )
@@ -95,6 +96,10 @@ async def lifespan(app: FastAPI):
         projection_service.start()
 
     drain_task = None
+    import asyncio
+    from src.services.story_import import jobs as import_jobs
+
+    import_task = asyncio.create_task(import_jobs.maintain())
     try:
         from src.services.portrait_image_jobs import recover_pending_portrait_image_jobs
 
@@ -105,8 +110,6 @@ async def lifespan(app: FastAPI):
                 len(recovered_portrait_job_ids),
             )
 
-        import asyncio
-
         try:
             from src.api.routers.images import _drain_pending_events
 
@@ -116,6 +119,8 @@ async def lifespan(app: FastAPI):
 
         yield
     finally:
+        import_task.cancel()
+        import_jobs.shutdown()
         stop_story_voice_worker()
         if projection_service is not None:
             projection_service.stop(wait=False)
@@ -187,6 +192,7 @@ app.add_middleware(
     allow_credentials=True,  # ★ 必须为 True 才能发送 Cookie
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],  # H-01: 收紧 methods
     allow_headers=[
+        "X-Import-Id",
         "X-Story-Source-SHA256",
         "X-Story-Source-Branch",
         "Last-Event-ID",
@@ -341,6 +347,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ---- Register routers ----
 app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
 app.include_router(games.router, prefix="/api/games", tags=["Games"])
+app.include_router(story_imports.router, prefix="/api/story-imports", tags=["StoryImports"])
 app.include_router(plaza.router, prefix="/api/plaza", tags=["Plaza"])
 app.include_router(character.router, prefix="/api/character", tags=["Character"])
 app.include_router(presets.router, prefix="/api/presets", tags=["Presets"])

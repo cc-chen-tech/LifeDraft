@@ -3,6 +3,8 @@
 验证服务定义、healthcheck 和网络配置符合预期。
 """
 
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -38,6 +40,21 @@ class TestDockerComposeContract:
         services = compose.get("services", {})
         backend = services.get("backend", {})
         assert "healthcheck" in backend, "backend 必须配置 healthcheck"
+
+    def test_story_upload_limit_is_scoped_and_the_live_mount_is_checked(self, compose):
+        for name in ("ecs-nginx.conf", "ecs-nginx-http.conf"):
+            config = Path("nginx", name).read_text()
+            route = config.split("location = /api/story-imports {", 1)[1].split("}", 1)[0]
+            assert "client_max_body_size 10m;" in route
+            assert "proxy_request_buffering off;" in route
+            assert "proxy_pass http://backend;" in route
+            assert config.count("client_max_body_size 10m;") == 1
+        labels = compose["services"]["nginx"]["labels"]
+        assert "STORY_NGINX_CONFIG_REVISION" in labels["live.story101.nginx-config"]
+        deploy = Path("scripts/deploy.sh").read_text()
+        assert 'STORY_NGINX_CONFIG_REVISION="$(git hash-object nginx/ecs-nginx.conf)"' in deploy
+        assert "exec -T nginx cat /etc/nginx/nginx.conf" in deploy
+        assert "cmp nginx/ecs-nginx.conf -" in deploy
 
     def test_nginx_depends_on_backend(self, compose):
         """nginx 必须依赖 backend"""

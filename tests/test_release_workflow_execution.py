@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("accounts", ["", "READER01,READER02"])
-def test_production_applies_and_revokes_only_sleep_mode_members(tmp_path, accounts):
+def test_production_applies_and_revokes_memberships_independently(tmp_path, accounts):
     deploy = _release_workflow("deploy-production.yml")["jobs"]["deploy"]
     step = next(s for s in deploy["steps"] if s["name"] == "Deploy via Docker Compose")
     # Run the deployed .env writer without invoking SSH or any deploy commands.
@@ -25,13 +25,28 @@ def test_production_applies_and_revokes_only_sleep_mode_members(tmp_path, accoun
     )}
     env["PATH"] = os.environ["PATH"]
     env["STORY_SLEEP_MEMBER_PUBLIC_IDS"] = accounts
+    imports = "" if accounts else "AUTHOR01"
+    env["STORY_IMPORT_MEMBER_PUBLIC_IDS"] = imports
     path = tmp_path / ".env"
-    path.write_text("STORY_SLEEP_MEMBER_PUBLIC_IDS=PREVIOUS\nSTORY_VIDEO_MEMBER_PUBLIC_IDS=VIDEO001\n")
+    path.write_text("STORY_SLEEP_MEMBER_PUBLIC_IDS=PREVIOUS\nSTORY_VIDEO_MEMBER_PUBLIC_IDS=VIDEO001\n"
+                    "STORY_IMPORT_MEMBER_PUBLIC_IDS=PREVIOUS\n")
     subprocess.run(["python3", "-c", script], cwd=tmp_path, env=env, check=True, timeout=10)
     rows = path.read_text().splitlines()
     assert f"STORY_SLEEP_MEMBER_PUBLIC_IDS={accounts}" in rows
     assert "STORY_SLEEP_MEMBER_PUBLIC_IDS=PREVIOUS" not in rows
     assert "STORY_VIDEO_MEMBER_PUBLIC_IDS=VIDEO001" in rows
+    assert f"STORY_IMPORT_MEMBER_PUBLIC_IDS={imports}" in rows
+    assert "STORY_IMPORT_MEMBER_PUBLIC_IDS=PREVIOUS" not in rows
+
+
+def test_member_lists_are_validated_before_remote_assignment():
+    deploy = _release_workflow("deploy-production.yml")["jobs"]["deploy"]
+    step = next(s for s in deploy["steps"] if s["name"] == "Deploy via Docker Compose")
+    for name in ("STORY_IMPORT_MEMBER_PUBLIC_IDS", "STORY_SLEEP_MEMBER_PUBLIC_IDS"):
+        assert name in step["env"]
+        guard = step["run"].split("# Only comma-separated")[1].split("\n", 1)[1].split("MINIMAX_API_KEY_B64=")[0]
+        assert subprocess.run(["bash", "-c", guard], env={name: "USER0001,USER0002"}).returncode == 0
+        assert subprocess.run(["bash", "-c", guard], env={name: "USER0001;invalid"}).returncode != 0
 
 
 @pytest.mark.parametrize(
