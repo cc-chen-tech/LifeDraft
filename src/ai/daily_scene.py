@@ -86,9 +86,11 @@ def next_day_actions(language: str) -> str:
     return (
         "给出明天仍能做的具体行动，今天可决定，隔夜仍有用。别把一瞬间的手势拆成一天。"
         "各项要改变同一件要紧事的走向，别把照办、再准备、再核对当成三条路。"
+        "先找出两件难以兼顾的事。若主角已有权作主，至少两项在明天执行时就能改变不同人的处境，余下一项可以继续求证。把代价写进行动里，让人听出选了这条路就放弃了什么。未证实的前提要写成条件。"
         if language == "zh" else
         "Give concrete actions still possible tomorrow. Decide now, with consequences beyond this moment. "
-        "Offer different courses on one consequential issue. Do not spend a day on a gesture or offer three preparations."
+        "Offer different courses on one consequential issue. Do not spend a day on a gesture or offer three preparations. "
+        "If the protagonist can act, offer at least two decisions that change someone's situation when carried out tomorrow. At most one choice should simply seek more information. Show what is at stake through the act itself. Make uncertain premises conditional. "
     )
 
 

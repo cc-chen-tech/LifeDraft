@@ -369,6 +369,9 @@ def test_menu_is_an_overnight_decision_only_for_daily_stories(lang, day):
         menu = get_options_only_prompt(_STORY, state, {}, lang)
         assert instant not in menu
         assert ("明天仍能做" if zh else "still possible tomorrow") in menu
+        assert ("明天执行时" if zh else "when carried out tomorrow") in menu
+        assert ("代价写进行动" if zh else "at stake") in menu
+        assert ("前提要写成条件" if zh else "premises conditional") in menu
         assert "transition_text" not in menu
         example = json.loads(menu.splitlines()[-1])
         assert example["settled"] and example["open"]
@@ -386,7 +389,7 @@ def test_menu_is_an_overnight_decision_only_for_daily_stories(lang, day):
 
 def test_private_status_in_a_menu_response_never_becomes_a_story_or_a_transition():
     response = json.dumps(
-        {"settled": "INTERNAL_DONE", "open": "INTERNAL_DECISION", **json.loads(_OPTIONS)},
+        {"settled": "INTERNAL_DONE", "unconfirmed": "INTERNAL_DOUBT", "open": "INTERNAL_DECISION", **json.loads(_OPTIONS)},
         ensure_ascii=False,
     )
     with round_settings(), round_transport(_STORY, response, day=1, quality="fast") as session:
@@ -485,3 +488,22 @@ def test_the_writer_treats_an_accepted_condition_as_part_of_the_act_without_prom
     assert all("守住这条线的代价" not in s for s in system[1:])
     if source == "accepted":
         assert choice in requests[0]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize(("language", "ending", "basis", "pending"), [
+    ("zh", "林岚猜船也许向东去了。渡口的人还没回信。", "主角确知", "正文没有证实"),
+    ("en", "Lin suspected the boat went east. No reply had come.", "knows for certain", "unverified"),
+])
+def test_overnight_menu_separates_an_open_question_from_a_verified_fact(language, ending, basis, pending):
+    state = dict(timeline=build_daily_timeline(start_date="2026-01-01", day_index=1), day_history=_days(1, {}))
+    with round_settings():
+        set_feature(_FLAG, True)
+        menu = get_options_only_prompt(ending, state, {}, language)
+        assert menu.index(ending) < menu.index(basis) < menu.index(pending)
+        headers = json.loads(menu.splitlines()[-1])
+        assert list(headers) == ["settled", "unconfirmed", "open", "options"]
+        assert ("难以兼得" if language == "zh" else "in tension") in headers["open"]
+        assert ("可以继续求证" if language == "zh" else "seek more information") in menu
+        assert "unconfirmed" not in json.loads(get_options_only_prompt(ending, {}, {}, language).splitlines()[-1])
+        set_feature(_FLAG, False)
+        assert "unconfirmed" not in json.loads(get_options_only_prompt(ending, state, {}, language).splitlines()[-1])
