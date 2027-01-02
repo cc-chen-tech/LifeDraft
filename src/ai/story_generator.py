@@ -2018,18 +2018,24 @@ class StoryGenerator:
                             ["篇幅超过上限。" if language == "zh" else f"The story is over the {limit_unit} limit."],
                             shape_instruction=instruction,
                         )
-                    # Reserve room for full shortening and its review if the
-                    # ordinary consistency judge cannot confirm the edit.
+                    # Usually leave room for full shortening. When there is
+                    # only one prose call left, a small overrun can still use
+                    # a paragraph edit and the independent review allowance.
+                    remaining_prose = min(
+                        max_story_requests - provider_requests_used,
+                        generation_tracker.budget.prose_call_limit - generation_tracker.prose_calls,
+                    )
                     revision = (
                         ListeningRevision.for_draft(story_text, narrative_budget)
                         if hard_shape_issues == ["story_too_long"]
                         and world_model and allow_ai_consistency
                         and not self._quality_profile.skip_ai_consistency_check
                         and generation_tracker.validation_calls + 2 <= generation_tracker.budget.validation_call_limit
-                        and generation_tracker.prose_calls + 2 <= generation_tracker.budget.prose_call_limit
-                        and provider_requests_used + 2 <= max_story_requests
+                        and remaining_prose > 0
                         else None
                     )
+                    if revision and remaining_prose == 1 and not revision.small_overrun:
+                        revision = None
                     if revision is not None:
                         proposal = _call_candidate_story(
                             kind="repair", listening_revision=revision, language=language,
@@ -2045,6 +2051,8 @@ class StoryGenerator:
                         if not final_shape_issues:
                             revision_source, story_text = story_text, proposal
                             review_prompt, local_edit = repair_prompt, True
+                        elif remaining_prose == 1:
+                            raise ValueError("Story shape validation failed: " + "; ".join(final_shape_issues))
                     if not revision_source:
                         # Showing the reviewer the original is useful even if the
                         # line editor returned no table. Reuse the scheduled call.

@@ -74,6 +74,42 @@ def _shortens(before: str, after: str) -> bool:
     return sum(block.size for block in matches) * 5 >= len(shortened) * 4
 
 
+def _edit_room(excess: int) -> float:
+    # Leave alternatives for edits that will not survive source matching.
+    return (excess + 230) * 5.2
+
+
+def _unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    values = dict(items)
+    if len(values) != len(items):
+        raise ValueError("Ambiguous paragraph numbers")
+    return values
+
+
+def _choose_cuts(savings: dict[int, tuple[int, int]], low: int, high: int) -> tuple[int, ...]:
+    """Prefer keeping dialogue intact, then touching fewer paragraphs.
+
+    At most 48 paragraphs and one best path per possible number of characters
+    removed. Descending traversal uses each proposal at most once.
+    """
+    paths: dict[int, tuple[int, int, tuple[int, ...]]] = {0: (0, 0, ())}
+    for index, (saving, spoken_loss) in sorted(savings.items()):
+        for total in sorted(paths, reverse=True):
+            target = total + saving
+            if target > high or total >= low:
+                continue
+            loss, count, indexes = paths[total]
+            candidate = (loss + spoken_loss, count + 1, (*indexes, index))
+            if target not in paths or candidate < paths[target]:
+                paths[target] = candidate
+    results = (score for amount, score in paths.items() if amount >= low)
+    return min(results, default=(0, 0, ()))[2]
+
+
+def _spoken(text: str) -> str:
+    return "".join(re.findall("“([^”]*)”", text))
+
+
 @dataclass(frozen=True)
 class ListeningRevision:
     parts: tuple[str, ...]
@@ -111,40 +147,47 @@ class ListeningRevision:
             # Ask for alternatives, not a quota of replacements. Some edits
             # lose a quotation or lack enough support in the source. Stop
             # applying as soon as the actual length is in the listening band.
-            if room >= (needed + 230) * 5.2 or len(selected) >= 48:
+            if room >= _edit_room(needed) or len(selected) >= 48:
                 break
         if room * 4 // 5 < needed:
             return None
         return cls(parts, frozenset(selected), budget.length.target_min, maximum)
 
+    @property
+    def small_overrun(self) -> bool:
+        """On a last attempt, require enough room for several alternative edits."""
+        excess = sum(_size(p) for p in self.parts[::2]) - self.maximum
+        room = sum(_size(self.parts[2 * (i - 1)]) for i in self.editable)
+        return excess <= self.maximum - self.minimum and room >= _edit_room(excess)
+
     def prompt(self) -> str:
-        passages = {
-            str(i): paragraph for i, paragraph in enumerate(self.parts[::2], 1)
-            if i in self.editable
-        }
+        passages = "\n".join(
+            f"原段号 {i}　{json.dumps(paragraph, ensure_ascii=False)}"
+            for i, paragraph in enumerate(self.parts[::2], 1) if i in self.editable
+        )
         return (
-            "你是中文小说的删节编辑。短段精编到30至45字，超过150字的长段保留原长的三分之一。每段保留关键行动和对白。"
-            "只用各段原有的字句按原先顺序删减，不增词，不拼接相邻段。保留原段中的人物原名、说话人、时间、因果、归属、否定和未定事实。"
-            "对白仍用成对的中文引号，不能改成旁白。每段须是可以直接放回原处的完整句子。"
-            "例如：原段“她停了半晌，轻轻叹了一口气，才对他低声道：‘这张收据，我到今天都没签过字。’”"
-            "可改成“她叹了一口气：‘这张收据，我没签过字。’”。"
-            "输出一个 JSON 对象，每个键是原段号，值是精编后的一段正文。没有把握可略过。\n"
-            + json.dumps(passages, ensure_ascii=False)
+            "把以下原段精编成短段。请逐段划掉重复的说辞、枝节和动作描写。保留关键的行动和回应。\n"
+            + passages
+            + "\n你只交删节稿，每段目标30至45字，超过150字的段落可留三分之一。"
+            "直接从各段摘出最要紧的几句，按原次序组成完整的短段。尽量整句删除，不改写。"
+            "别删掉说话人、否定、关键条件或时间，保留人物原名、对白引号和原意。无法缩短的段落略过。\n"
+            '只输出一个 JSON 对象，键是原段号，值是短段正文。如 {"7":"她把信交给弟弟：“别打开。”"}。'
         )
 
     def apply(self, reply: str) -> str:
         """Only replace named paragraphs, then submit the whole draft to the normal gates."""
         original = "".join(self.parts)
         try:
-            values = json.loads(reply)
+            values = json.loads(reply, object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError, TypeError):
             return original
         if not isinstance(values, dict):
             return original
         existing = {_letters(p) for p in self.parts[::2]}
-        counts = Counter(_letters(v) for v in values.values() if isinstance(v, str))
-        remaining = _size(original)
         parts = list(self.parts)
+        # Count duplicate text only among usable replacements. A bogus
+        # paragraph number or a mismatched source cannot veto an actual edit.
+        edits: dict[int, str] = {}
         for key, value in values.items():
             if not isinstance(value, str) or not re.fullmatch("[1-9][0-9]{0,4}", key):
                 continue
@@ -153,22 +196,25 @@ class ListeningRevision:
                 continue
             position = 2 * (index - 1)
             before = parts[position]
-            if ("“" in before) != ("“" in value):
+            if before.count("“") != value.count("“"):
                 continue
             length, revised = _size(before), _size(value)
             if (
-                revised >= length or _letters(value) in existing or counts[_letters(value)] > 1
+                revised >= length or _letters(value) in existing
                 or normalize_generated_story(value, language="zh") != value
                 or not _shortens(before, value)
             ):
                 continue
-            projected = remaining - length + revised
-            if projected < self.minimum:
-                continue
-            parts[position] = value
-            remaining = projected
-            if remaining <= self.maximum:
-                break
-        # A later repair must always receive the original if these edits
-        # did not produce a complete, usable candidate.
-        return "".join(parts) if remaining <= self.maximum else original
+            edits[index] = value
+
+        counts = Counter(_letters(value) for value in edits.values())
+        savings = {}
+        for index, value in edits.items():
+            if counts[_letters(value)] == 1:
+                before = parts[2 * (index - 1)]
+                loss = sum((Counter(_spoken(before)) - Counter(_spoken(value))).values())
+                savings[index] = (_size(before) - _size(value), loss)
+        size = _size(original)
+        for index in _choose_cuts(savings, size - self.maximum, size - self.minimum):
+            parts[2 * (index - 1)] = edits[index]
+        return "".join(parts)
