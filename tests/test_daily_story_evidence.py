@@ -101,7 +101,9 @@ def test_daily_extraction_keeps_the_reply_budget_on_both_attempts(
 ):
     set_feature("daily_story_evidence", False)
     story, choice = _sample(language)
-    commitment = {"description": choice, "status": "active"}
+    promise = "学徒答应周五归还账本。" if language == "zh" else "The apprentice promised to return the ledger on Friday."
+    story += " " + promise
+    commitment = {"action": "new", "description": promise}
     reply = json.dumps({"summary": story, "commitment_updates": [commitment]})
     # A reasoning-only reply can hit the cap without producing a single JSON token.
     responses = [("", "length"), reply] if truncated else [reply]
@@ -115,6 +117,14 @@ def test_daily_extraction_keeps_the_reply_budget_on_both_attempts(
             assert result["summary"] == story
         else:
             assert result["commitment_updates"] == [commitment]
+            from src.game.state import PlayerState
+            from src.game.world_model_updater import WorldModelUpdater
+
+            state = PlayerState(player_name="林岚" if language == "zh" else "Mara")
+            WorldModelUpdater.process_commitment_updates(state, result["commitment_updates"])
+            obligations = state.world_model_data["active_commitments"]
+            assert len(obligations) == 1 and obligations[0]["status"] == "pending"
+            assert obligations[0]["description"] in story and choice not in story
         assert len(requests) == len(responses)
         for request in requests:
             assert request["model"] == model
