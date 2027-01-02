@@ -102,7 +102,7 @@ class RoundOptionRecovery:
 
     def prepare_daily_options(
         self, options: list[EventOption], state: dict[str, Any],
-        *, screen_all: bool = True,
+        *, screen_all: bool = True, roster_only: bool = False,
     ) -> list[EventOption]:
         """Keep safe actions. Only an unusable action needs a new menu slot."""
         from config.prompts._helpers import _collect_available_people
@@ -110,7 +110,7 @@ class RoundOptionRecovery:
         from src.observability.story_delivery import note_option_repair
 
         cast = _collect_available_people(self.character_settings)
-        closed = uses_preset_daily_cast(state, self.character_settings)
+        closed = roster_only or uses_preset_daily_cast(state, self.character_settings)
         hero = resolve_protagonist_name(state, self.character_settings, None)
         # The hero is valid in a label. A derived namesake card cannot receive a
         # score unless the author has declared that other person independently.
@@ -128,14 +128,14 @@ class RoundOptionRecovery:
         usable = []
         for option in options:
             scores = option.effects.get("relationships", {})
-            if not scores and not screen_all:
+            if "relationships" not in option.effects and not screen_all:
                 # Do not promote unrelated shadow warnings to rejections on
                 # the unprotected path. All score-bearing options are checked.
                 usable.append(option)
                 continue
             resolved = _daily_scores(scores, self.available_people, names, roles, hidden, closed=closed)
             for key in unverified_relationship_names(
-                resolved, self.story, self.available_people, self.language,
+                resolved, self.story, self.available_people, self.language, legacy_final=True,
             ):
                 del resolved[key]
             effects = dict(option.effects, relationships=resolved)

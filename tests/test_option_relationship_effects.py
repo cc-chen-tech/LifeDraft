@@ -209,13 +209,18 @@ def _menu(first, effects, last):
         (True, {"relationships": {"陌生姓名": 2}, "mood": 1}),
         (True, {"relationships": {"医生": 2}}),
         (False, {"relationships": {"陈平": "2"}}),
+        (True, {"mood": 1, "relationships": {"陈平": "2"}}),
+        (True, {"mood": 1, "relationships": {"陈平": True}}),
+        (False, None),
+        (False, False),
+        (False, []),
         (False, {"relationships": {"陈平": True}}),
         (False, {"relationships": {}}),
     ],
 )
 def test_failed_effect_repair_replaces_just_one_choice_before_publication(path, unsafe, effects):
     story = "林岚在旧仓库找到相册，家属提出索还相册，报馆也想收购。"
-    doctor = bool({"医生", "陈平"}.intersection(effects.get("relationships", {})))
+    doctor = isinstance(effects, dict) and bool({"医生", "陈平"}.intersection(effects.get("relationships", {})))
     if doctor:
         story = "陈平替她打开仓库。" + story
     first = "请张医生归还相册" if unsafe else "在报馆公开相册"
@@ -300,6 +305,50 @@ def test_daily_scores_distinguish_hero_from_explicit_namesake_even_in_main_scene
             {"mood": 1} if source == "hidden" else {"mood": 1, "relationships": {"林岚": 3}}
         )
         assert len(requests) == 3 and tracker.option_calls == 1
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_daily_relationship_evidence_agrees_with_the_final_check(protected):
+    menu = RoundOptionRecovery("Mara gave the album to Weiß.", "en", None, ["Mara"])
+    option = EventOption(
+        text="Bring receipts to the shop",
+        effects={"mood": 1, "relationships": {"WEISS": 2}},
+        likely_choice=True,
+    )
+    repaired = menu.prepare_daily_options(
+        [option], {"player_name": "Mara", "timeline": {"version": 2}}, screen_all=protected,
+    )
+    assert repaired == [option.model_copy(update={"effects": {"mood": 1}})]
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_due_event_only_scores_the_prompt_cast_without_replacing_the_story(limited):
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.round.event_generator import RoundEventGenerator
+    from tests.test_story_policy_shadow_contract import local_provider
+
+    story = "林岚在照相馆找到了底片。周谨付清欠款，收下收据，请她决定相册的去处。"
+    state = PlayerState(
+        player_name="林岚", age=28, timeline_version=2,
+        timeline=build_daily_timeline(start_date="2026-04-10", day_index=1),
+        relationships={"陌生姓名": 50, "周谨": 50},
+        character_settings={"relationships": {"key_people": [{"name": "周谨", "role": "同学"}]}},
+    )
+    effects = {"mood": 1, "relationships": {"周谨": 2, "陌生姓名": 2}}
+    data = json.loads(_menu("亲自把相册交给家属", effects, "把相册交到馆藏室"))
+    response = json.dumps({"event_description": story, **data}, ensure_ascii=False)
+    with round_settings(), local_provider(response) as (gen, calls):
+        set_feature("daily_choice_payoff", limited)
+        engine = RoundEventGenerator(lambda: state, gen, lambda: "zh", None, None, None)
+        event = engine._generate_scheduled_event(
+            [{"description": "结清欠款", "parties": ["周谨"]}], state,
+        )
+    assert event is not None and event.event_description == story and len(calls) == 1
+    assert "陌生姓名" not in calls[0]["messages"][-1]["content"]
+    assert [o.text for o in event.options] == [o["text"] for o in data["options"]]
+    expected = {"mood": 1, "relationships": {"周谨": 2}}
+    assert event.options[0].effects == expected
+    assert project_daily_choice(state, event, option_index=0, language="zh").record["effects_applied"] == expected
 
 
 def test_weekly_screen_retains_unicode_case_insensitive_evidence():

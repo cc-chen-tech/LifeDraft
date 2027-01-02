@@ -550,8 +550,15 @@ class OptionGenerator:
                 candidate = EventOption(**raw_option)
                 # An explicitly neutral action is valid on the original menu
                 # path. A supplied score that failed parsing is not neutral.
-                if daily_mode and not candidate.effects and raw_option.get("effects") and not repair_recommendation:
-                    continue
+                if daily_mode:
+                    supplied = raw_option.get("effects")
+                    if not candidate.effects and supplied != {} and not repair_recommendation:
+                        continue
+                    if isinstance(supplied, dict) and "relationships" in supplied:
+                        # Keep the presence of a relationship claim through label
+                        # screening even if normalization removed all its deltas.
+                        # prepare_daily_options removes the empty group.
+                        candidate.effects.setdefault("relationships", {})
                 parsed.append(candidate)
             except Exception as exc:
                 logger.warning("Ignoring malformed option candidate error_type=%s", type(exc).__name__)

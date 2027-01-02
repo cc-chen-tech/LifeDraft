@@ -1441,6 +1441,18 @@ class RoundEventGenerator:
                     )
 
                     if event_desc:
+                        if daily_mode:
+                            from src.ai.round_options import RoundOptionRecovery, validation_people_names
+
+                            # The scheduled prompt lists the authored cast, not
+                            # all relationship cards or every party in a note.
+                            menu = RoundOptionRecovery(
+                                event_desc, self.language, character_settings,
+                                validation_people_names(state_dict, character_settings),
+                            )
+                            options = menu.prepare_daily_options(
+                                options, state_dict, screen_all=False, roster_only=bool(available_people_names),
+                            )
                         options = OptionGenerator.complete_new_event_options(
                             options,
                             story_description=event_desc,
