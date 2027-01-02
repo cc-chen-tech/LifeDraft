@@ -181,6 +181,7 @@ class ConsistencyValidator:
         max_output_tokens: int = 4096,
         revision_source: str = "",
         require_edit_confirmation: bool = True,
+        daily_context: str = "",
     ) -> ValidationResult:
         """
         Validate a generated story for consistency with the world model.
@@ -280,6 +281,7 @@ class ConsistencyValidator:
                 language=language,
                 profiled_characters=profiled_characters,
             )
+            prompt += daily_context
             if revision_source:
                 prompt += (
                     "\n\n【同轮精简对照】上方待检查故事是精简稿。以下原稿仅供对照，"

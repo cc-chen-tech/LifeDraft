@@ -398,3 +398,61 @@ def test_private_status_in_a_menu_response_never_becomes_a_story_or_a_transition
     assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (1, 0, 1)
     assert "".join(chunks) == _STORY and result.event_description == _STORY
     assert len(result.options) == 3 and len(requests) == 2
+
+
+def test_review_separates_the_chosen_terms_from_proof_of_success_on_the_correct_date():
+    review = json.dumps({"issues": [], "should_retry": False})
+    choice = "先请客人到店，等她亲自签字才能交货"
+    with round_settings(), round_transport(_STORY, review, _OPTIONS, day=1, quality="expert") as session:
+        generate, args, tracker, requests, _ = session
+        set_feature(_FLAG, True)
+        state = args["player_state"]
+        state["day_history"] = [dict(_days(1, {})[0], choice=choice)]
+        generate(**args)
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (1, 1, 1)
+    writer, check, _ = [r["messages"][-1]["content"] for r in requests]
+    assert "行动条件" in writer and "后续" in writer
+    assert choice in check and "2026-08-13" in check and "2026-08-12" in check
+    assert "行动条件" in check and "受阻" in check and "逐字" in check
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_condition_review_uses_only_an_unambiguous_settled_yesterday(lang):
+    from src.ai.daily_scene import daily_review_context
+
+    terms = 'Meet Sam "alone" before unlocking the gallery.'
+    old = dict(_days(1, {})[0], choice=terms)
+    clock = build_daily_timeline(start_date="2024-02-28", day_index=1)
+    state = dict(timeline=clock, day_history=[old])
+    with round_settings():
+        set_feature(_FLAG, False)
+        assert not daily_review_context(state, lang)
+        set_feature(_FLAG, True)
+        before = deepcopy(state)
+        check = daily_review_context(state, lang)
+        assert json.dumps(terms) in check and "2024-02-29" in check and "2024-03-01" in check
+        assert ("行动条件" if lang == "zh" else "Chosen terms") in check
+        assert state == before
+        for history in (
+            [], [dict(old, status="pending")], [dict(old, day_index=1)],
+            [old, dict(old, event_id="other", choice="another choice")],
+            [dict(old, story_date="2024-02-26")], [dict(old, choice="A" * 9000 + " only if paid")],
+            [dict(old, legacy_story_continuation=old["event_description"])],
+        ):
+            assert not daily_review_context(dict(state, day_history=history), lang)
+        assert not daily_review_context(dict(state, timeline={"version": 1}), lang)
+        for corrupt in ({"current_date": "2024-03-02"}, {"start_date": "bad"}, {"start_date": "9999-12-30"}):
+            assert not daily_review_context(dict(state, timeline={**clock, **corrupt}), lang)
+
+
+def test_inconsistent_start_type_cannot_relabel_an_old_selection_as_yesterday():
+    from src.ai.daily_scene import daily_review_context, writing_choice_outcome
+
+    state = {
+        "timeline": dict(build_daily_timeline(start_date="2024-02-28", day_index=1), start_date=20240228),
+        "day_history": [dict(_days(1, {})[0], story_date="2024-02-26")],
+    }
+    with round_settings():
+        set_feature(_FLAG, True)
+        assert not writing_choice_outcome(state)
+        assert not daily_review_context(state, "zh")

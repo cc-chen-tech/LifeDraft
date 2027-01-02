@@ -1430,6 +1430,8 @@ def build_daily_story_mode_constraint(
                 narration = (
                     "用第三人称。尽早让主角亲自尝试所选行动的每一部分，别让旁人替主角办完。"
                     "若选择是委托或等待，写出托付或等待的实际影响。"
+                    "保留行动条件，尤其是谁在场、谁先动、做到哪一步才可继续。传话只算发出请求。"
+                    "后续真要动手时，让读者看见条件满足、受阻或改变的经过。别跳过约定，替主角反悔。"
                 )
             ending = (
                 f"第{day_index}天的明日是今天（第{day_number}天）。按说话当天算，不把回忆、传闻或猜测当约定。"
@@ -1441,11 +1443,12 @@ def build_daily_story_mode_constraint(
             )
             if daily_chapter_length(player_state, language) == "listen":
                 ending += (
-                    "开篇尽快让行动见到结果，随后写出这个结果怎样改变了一个人的打算。"
-                    "有人得到一直想要的东西，也可能为它付出代价。用现场发生的事让读者看见，"
-                    "别靠又一条线索、另一个新人物或未曾写过的往事制造波折。"
-                    "后半章写结果带来的余波，可以安静。不要让主角替玩家拍板下一次取舍。"
-                    "已经发生的交接、答复与拒绝，本章后面不能又恢复成等待。"
+                    "按约3000字安排今天的行动。把篇幅用在局面改变之后。"
+                    "开篇让昨日的行动碰上一个有自己打算的人。到中段，给一件读者等了许久的事一个明确结果。"
+                    "接着让当事人据此真的做一件原先不会做的事，使原有办法行不通或打开新的路。"
+                    "写到有人当场付出代价或得到好处，再写余波，可以很安静。"
+                    "线索到手后要用它办事。别再以多查一处、又约一次或坐等消息代替结果。"
+                    "不要用反复收放物件、复述刚才的对话凑字，也不要替玩家拍板下一次取舍。"
                 )
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
@@ -1483,7 +1486,9 @@ def build_daily_story_mode_constraint(
         if not continued:
             narration = (
                 "In third person, show the protagonist taking the chosen action early. Do not let a bystander do it "
-                "for them. For delegation or waiting, show what the decision changes."
+                "for them. For delegation or waiting, show what the decision changes. "
+                "Keep the chosen terms through execution, including participants, order and prerequisites. "
+                "Sending a request is not consent. Show how a condition is met, blocked or renegotiated."
             )
         ending = (
             "Give the outcome room. If blocked, show whose opportunity, security or allegiance changed. "
