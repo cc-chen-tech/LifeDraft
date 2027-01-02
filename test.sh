@@ -436,6 +436,7 @@ run_mypy() {
         src/game/assistant_grounding.py
         src/services/story_tts_provider.py
         src/services/story_voice_reading.py
+        src/services/story_sleep.py
         src/services/story_cast.py
         src/services/story_cast_render.py
         src/services/story_dialogue.py

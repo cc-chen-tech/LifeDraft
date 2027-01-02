@@ -1266,6 +1266,7 @@ def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int, session: Any = None, reconnect: bool = False,
     source_digest: Optional[str] = None,
+    sleep_mode: bool = False,
 ) -> Dict[str, Any]:
     """Use the same choice commit boundary for synchronous and SSE requests."""
     from src.api.services.choice_source import require_choice_receipt, require_choice_source
@@ -1295,6 +1296,11 @@ def _settle_daily_choice(
 
     def guard(db: Any) -> bool:
         require_owner()
+        if sleep_mode:
+            from src.services.story_sleep import sleep_mode_available
+
+            if not sleep_mode_available(db, session.user_id):
+                raise StaleGameState("sleep_mode_unavailable")
         if retrying and not _same_chapter(source, _saved_state(db, game_id)):
             raise StaleGameState("stale_event_revision")
         if resolution is not None and resolution.next_event is not None:
@@ -1342,6 +1348,13 @@ def _settle_daily_choice(
             require_choice_receipt(game_id, prior, source.save_branch, source_digest, daily=True)
         elif settling and event is not None:
             require_choice_source(game_id, event, source.save_branch, source_digest)
+        # Check the same locked, versioned menu as a manual settlement.
+        # A reconnect can only read its existing receipt, never submit again.
+        if sleep_mode and settling:
+            if not source_digest or [
+                index for index, option in enumerate(event.options) if option.likely_choice
+            ] != [option_index]:
+                raise ValueError("stale_event_revision")
         require_owner()
         if settling:
             game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
@@ -1385,6 +1398,7 @@ async def stream_choice(
     weekly_request: Optional[WeeklyChoice] = None,
     source_digest: Optional[str] = None,
     source_branch: Optional[str] = None,
+    sleep_mode: bool = False,
 ):
     """Stream progress while the worker runs, then deliver only a verified saved choice."""
     from src.api.session_store import GameLoopSession
@@ -1428,6 +1442,7 @@ async def stream_choice(
                 result_holder[0] = _settle_daily_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
                     session=session, reconnect=last_event_id is not None, source_digest=source_digest,
+                    sleep_mode=sleep_mode,
                 )
         except (SQLAlchemyError, StoryDeliveryUnavailable) as e:
             # The first menu read may fail even if the final branch read

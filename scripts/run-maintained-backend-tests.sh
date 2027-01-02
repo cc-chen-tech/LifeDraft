@@ -136,6 +136,7 @@ maintained_tests=(
   tests/test_story_voice_chapter_contract.py
   tests/test_story_voice_version.py
   tests/test_story_voice_routes_v2.py
+  tests/test_story_sleep_mode.py
   tests/test_music_runtime_removed.py
   tests/test_integration_real_db.py
   tests/test_database.py

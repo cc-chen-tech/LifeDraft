@@ -31,8 +31,10 @@ from src.api.services.session_service import StoryDeliveryUnavailable, story_del
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
 from src.api.session_store import GameLoopSession, session_store
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
+from src.database.models import SessionLocal
 from src.game.daily_timeline import is_daily_timeline
 from src.observability.story_delivery import SubscriberWait
+from src.services.story_sleep import sleep_mode_available
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -157,6 +159,16 @@ def _weekly_request(
     )
 
 
+def _require_sleep_choice(
+    user_id: Optional[int], req: MakeChoiceRequest, daily: bool, source_digest: Optional[str],
+) -> None:
+    with SessionLocal() as db:
+        if not sleep_mode_available(db, user_id):
+            raise HTTPException(403, "睡眠模式是会员功能")
+    if not daily or not req.event_id or req.revision is None or not source_digest:
+        raise HTTPException(409, detail=STALE)
+
+
 @router.post("/{game_id}/choice")
 async def make_choice(
     game_id: int,
@@ -172,6 +184,8 @@ async def make_choice(
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
+    if req.sleep_mode:
+        await asyncio.to_thread(_require_sleep_choice, user_id, req, daily_mode, source_digest)
     last_event_id = _parse_last_event_id(request)
     weekly = None if daily_mode else _weekly_request(
         game_loop, game_id, user_id, req, last_event_id, bound_owner=session, source_digest=source_digest,
@@ -197,6 +211,7 @@ async def make_choice(
             revision=req.revision,
             weekly_request=weekly, source_digest=source_digest,
             source_branch=source_branch,
+            sleep_mode=req.sleep_mode,
         ),
         media_type="text/event-stream",
         headers={
@@ -289,6 +304,8 @@ async def make_choice_sync(
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
+    if req.sleep_mode:
+        await asyncio.to_thread(_require_sleep_choice, user_id, req, daily_mode, source_digest)
     weekly = None if daily_mode else _weekly_request(
         game_loop, game_id, user_id, req, bound_owner=session, source_digest=source_digest, sync=True,
     )
@@ -306,6 +323,7 @@ async def make_choice_sync(
             return _settle_daily_choice(
                 game_loop, game_id, event_id=req.event_id, revision=req.revision,
                 option_index=req.option_index, session=session, source_digest=source_digest,
+                sleep_mode=req.sleep_mode,
             )
 
     try:

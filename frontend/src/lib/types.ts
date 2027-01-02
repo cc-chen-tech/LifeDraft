@@ -20,6 +20,7 @@ export interface PhoneLoginRequest {
 }
 
 export interface VoiceReadingSettingsResponse {
+  sleep_mode_available?: boolean;
   speech_controls?: SpeechControls;
   member_required: boolean;
   enabled: boolean;
