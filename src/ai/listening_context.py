@@ -23,8 +23,11 @@ class ListeningContext:
     background: str
     references: str
     yesterday: str
+    quote_in_review: bool = True
 
     def review_context(self, choice: str) -> str:
+        if not self.quote_in_review:
+            return choice
         return (
             "\n\n【前一日原文，核对时间和事实用】以下内容均为昨日所写，只供取证。引文中的今天是昨日，不是待检查的这"
             "一天。引文里的明天才是本章当天。不能把另一次见面、别人的约定或尚未决定的打算移给主角。\n"
@@ -116,13 +119,21 @@ def listening_context(
     if (
         latest.get("legacy_story_continuation")
         or not isinstance(story, str) or not 600 <= len(story) <= 5000
-        or saved_story_ending(story, len(story)) != " ".join(story.split())
     ):
         return None
 
     from src.game.daily_enrichment import receipt_sources
 
     rejected, _ = receipt_sources(state.get("world_projection_state"), days)
+    quote_in_review = saved_story_ending(story, len(story)) == " ".join(story.split())
+    # The full last story is already in the verified writer suffix. A restriction
+    # on copying it to another prompt need not reinstate all the older chapters.
+    # Do not add excerpts or derived obligations to the independent review.
+    if not quote_in_review and (
+        len(days) - 1 in rejected or not _note(latest)
+        or story != story.strip() or "已接受故事：" + story not in tail
+    ):
+        return None
     notes = []
     for pos, day in enumerate(days[:-1]):
         required = pos >= start
@@ -157,4 +168,5 @@ def listening_context(
         background="\n\n".join(filter(None, (prefix, rendered[len(tail):].strip()))),
         references=_GUIDE + json.dumps(notes, ensure_ascii=False, separators=(",", ":")),
         yesterday=json.dumps(story, ensure_ascii=False),
+        quote_in_review=quote_in_review,
     )

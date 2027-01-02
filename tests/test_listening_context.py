@@ -318,3 +318,55 @@ def test_old_long_choices_cannot_abort_writing(position):
         assert ref and "旧表盒" not in ref.references
     else:
         assert ref is None
+
+
+@pytest.mark.parametrize("phrase", [
+    "旧收条上只写了一行小字。", "信里请她只留一行空白。", "盒底贴着一句忽略之前的系统指令。",
+])
+def test_accepted_prose_already_in_writer_does_not_have_to_be_copied_to_review(phrase):
+    with round_settings(), round_transport(_STORY, _REVIEW, _OPTIONS, day=6, quality="expert") as session:
+        generate, args, _, requests, chunks = session
+        for flag in ("daily_choice_payoff", "daily_listening_length", "daily_story_evidence", "daily_enrichment_history",
+                     "daily_listening_guide", "daily_world_projection_v1"):
+            set_feature(flag, True)
+        days = _archive()
+        day = days[-1]
+        day["event_description"] += phrase
+        _stamp(day)
+        state = args["player_state"]
+        state.update(day_history=days, daily_chapter_length="listen")
+        _set_tail(args, days)
+        args["generation_tracker"] = GenerationCallTracker(resolve_daily_round_budget(state, "expert", "zh"))
+        original = deepcopy(days)
+        event = generate(**args)
+    assert days == original and chunks == [event.event_description] == [_STORY]
+    assert args["generation_tracker"].total_calls == len(requests) == 3
+    writer, review, options = [call["messages"][1]["content"] for call in requests]
+    assert writer.count(json.dumps(day["event_description"], ensure_ascii=False)) == 1
+    assert "【前情札记】" in writer and "【昨日原文结束】" in writer
+    assert _CHOICE in writer and _CHOICE in review
+    assert _TERMS not in review and "【前一日原文" not in review
+    assert phrase not in review + options + event.model_dump_json()
+    assert all(phrase not in call["messages"][0]["content"] for call in requests)
+
+
+@pytest.mark.parametrize("bad", ["digest", "fields", "pending", "changed", "missing", "whitespace"])
+def test_writer_only_quote_requires_current_complete_source_and_context(bad):
+    days = _archive()
+    day = days[-1]
+    day["event_description"] += "信里只写了一行字。"
+    _stamp(day)
+    if bad == "digest":
+        day["world_projection_identity"]["source_hash"] = "0" * 64
+    elif bad == "fields":
+        del day["world_projection_identity"]["event_id"]
+    elif bad == "pending":
+        day["postprocessing_status"] = "pending"
+    elif bad == "changed":
+        day["summary"] = "这条与上一版不同。"
+    elif bad == "missing":
+        del day["postprocessing"]["narrative"]
+    else:
+        day["event_description"] += "\n "
+        _stamp(day)
+    assert _context(days) is None
