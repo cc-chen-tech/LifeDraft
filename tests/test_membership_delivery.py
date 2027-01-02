@@ -38,6 +38,46 @@ def _remaining(uid):
 
 @pytest.mark.usefixtures("isolated_story_settings")
 class TestGeneratedChapters:
+    @pytest.mark.parametrize(
+        "route", ["choice", "choice-sync", "custom-choice", "custom-choice-sync"]
+    )
+    @pytest.mark.parametrize("rounds", [1, 3])
+    async def test_weekly_last_choice_needs_no_extra_chapter(self, route, rounds):
+        from config.settings import settings
+        from src.database.singletons import get_game_db
+        from tests.test_weekly_choice_authority import choice, result, weekly
+
+        with weekly(route) as (game_id, uid, loop, calls):
+            _enroll(uid, spent=3)
+            state = loop.player_state
+            state.rounds_per_week = rounds
+            state.week = settings.TOTAL_WEEKS - 1
+            state.current_round = rounds - 1
+            assert get_game_db().save_game_progress(game_id, state)
+            async with client(uid) as api:
+                action = {**choice(route), "event_id": "tower", "revision": 1}
+                reply = await api.post(f"/api/games/{game_id}/{route}", json=action)
+                assert result(reply, route)["game_over"] is True
+            assert snapshots(game_id)[-1]["resume_view"]["phase"] == "ending"
+            assert calls and _remaining(uid) == 0
+
+    @pytest.mark.parametrize("weeks_left, round_index", [(1, 1), (2, 2)])
+    async def test_weekly_nonterminal_choice_still_checks_credit(self, weeks_left, round_index):
+        from config.settings import settings
+        from src.database.singletons import get_game_db
+        from tests.test_weekly_choice_authority import NORMAL, weekly
+
+        with weekly("choice-sync") as (game_id, uid, loop, calls):
+            _enroll(uid, spent=3)
+            state = loop.player_state
+            state.week = settings.TOTAL_WEEKS - weeks_left
+            state.rounds_per_week = 3
+            state.current_round = round_index
+            assert get_game_db().save_game_progress(game_id, state)
+            async with client(uid) as api:
+                reply = await api.post(f"/api/games/{game_id}/choice-sync", json=NORMAL)
+                assert reply.status_code == 402 and not calls
+
     @pytest.mark.parametrize("daily", [True, False])
     async def test_real_generation_and_saved_session_replay_cost_one_chapter(self, daily):
         with saved_story(*GENERATION, daily=daily, current=False) as (game_id, uid, loop, calls):
@@ -168,6 +208,36 @@ class TestRecommendedChapters:
         assert _remaining(uid) == 3 and not chapters._saved(game)["day_history"]
         assert chapters._choose(game, session=reader_session)["prefetch_hit"]
         assert _remaining(uid) == 2
+
+    @pytest.mark.parametrize("route", ["choice", "choice-sync"])
+    def test_zero_balance_only_allows_the_last_daily_choice(
+        self, reader, reader_session, game, route
+    ):
+        from config.settings import settings
+        from src.database.singletons import get_game_db
+        from src.game.daily_timeline import (DAILY_TIMELINE_TOTAL_DAYS,
+                                             build_daily_timeline)
+
+        uid = reader_session.user_id
+        _enroll(uid, spent=3)
+        state = game.player_state
+        # A migrated story's old round counters do not determine its ending.
+        state.week = settings.TOTAL_WEEKS - 1
+        state.current_round = state.rounds_per_week - 1
+        for remaining in (2, 1):
+            state.timeline = build_daily_timeline(
+                start_date="2026-08-13", day_index=DAILY_TIMELINE_TOTAL_DAYS - remaining
+            )
+            game.current_event.story_date = state.timeline["current_date"]
+            state.current_event_data = game.current_event.model_dump()
+            assert get_game_db().save_game_progress(game.game_id, state)
+            result = sleep._submit(reader, game, route, sleep=False)
+            if remaining == 2:
+                assert result.status_code == 402 and not chapters._saved(game)["day_history"]
+            else:
+                assert result.status_code == 200 and "event: error" not in result.text
+                assert chapters._saved(game)["timeline"]["game_over"]
+                assert _remaining(uid) == 0
 
     @pytest.mark.parametrize("route", ["choice", "choice-sync"])
     def test_zero_balance_keeps_current_menu_and_never_starts_speculation(

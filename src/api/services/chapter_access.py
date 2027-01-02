@@ -5,9 +5,10 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 
+from config.settings import settings
 from src.database.models import SessionLocal
 from src.game.daily_generation_intent import pending_daily_choices
-from src.game.daily_timeline import DAILY_TIMELINE_TOTAL_DAYS
+from src.game.daily_timeline import DAILY_TIMELINE_TOTAL_DAYS, is_daily_timeline, weekly_slot
 from src.game.weekly_choices import weekly_choices_pending
 from src.services.membership import QuotaExhausted, can_generate
 
@@ -20,7 +21,13 @@ def quota_error() -> HTTPException:
 
 def ends_story(state: Any) -> bool:
     timeline = getattr(state, "timeline", None)
-    return isinstance(timeline, dict) and timeline.get("day_index") == DAILY_TIMELINE_TOTAL_DAYS - 1
+    if isinstance(timeline, dict) and is_daily_timeline(state):
+        return bool(timeline.get("day_index") == DAILY_TIMELINE_TOTAL_DAYS - 1)
+    # Weekly saves can have different numbers of rounds. The last choice
+    # advances to the ending and never requests another playable chapter.
+    rounds = getattr(state, "rounds_per_week", None)
+    slot = weekly_slot(getattr(state, "week", None), getattr(state, "current_round", None))
+    return isinstance(rounds, int) and rounds > 0 and slot == (settings.TOTAL_WEEKS - 1, rounds - 1)
 
 
 async def require_credit(user_id: Optional[int]) -> None:
@@ -48,7 +55,7 @@ async def require_choice_credit(
     cursor: Optional[int] = None,
 ) -> None:
     # A duplicate can only recover an old receipt. Also let the reader finish
-    # the final day without purchasing a chapter that can never be generated.
+    # the story without purchasing a chapter that can never be generated.
     event = loop.current_event
     if (
         cursor is None
