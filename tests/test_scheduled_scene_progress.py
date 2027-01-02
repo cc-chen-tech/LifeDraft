@@ -91,6 +91,9 @@ def test_due_commitments_follow_the_actual_choice_without_prescribing_success(la
     assert ("围绕兑现上述承诺" if zh else "center on fulfilling") not in prompt
     assert ("受阻或改期" if zh else "blocked or postponed") in prompt
     assert ("明天仍能做" if zh else "still possible tomorrow") in prompt
+    assert ("明天执行时" if zh else "when carried out tomorrow") in prompt
+    assert ("代价写进行动" if zh else "at stake") in prompt
+    assert ("前提要写成条件" if zh else "premises conditional") in prompt
     assert ("今天约好的" if zh else "due today") in prompt
     assert ("下一步" if zh else "next step") in prompt
     assert ("尚未到期" if zh else "future commitments") in prompt

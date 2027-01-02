@@ -1574,7 +1574,8 @@ def _option_output_example(language: str, daily: bool, *, overnight: bool = Fals
     example: Dict[str, Any] = {}
     if overnight:
         example["settled"] = "已发生的变化" if language == "zh" else "What changed"
-        example["open"] = "主角还要决定的事" if language == "zh" else "The remaining decision"
+        example["unconfirmed"] = "尚不确定的前提或空串" if language == "zh" else "Unconfirmed premise or empty string"
+        example["open"] = "主角要在哪两件难以兼得的事之间作决定" if language == "zh" else "Two interests in tension"
     example["options"] = options
     return json.dumps(example, ensure_ascii=False)
 
@@ -1690,7 +1691,9 @@ def get_options_only_prompt(
         if overnight:
             action = next_day_actions(language)
             daily_transition_requirement = (
-                "\n7. 先按结尾核对已经生效的变化和仍由主角决定的一件事，分别写入 settled 和 open，各限20字。"
+                "\n7. 先按结尾核对三件事，各限20字。settled 写主角确知的变化。unconfirmed 写正文没有证实、"
+                "却会影响决定的推测或待回的消息，没有则留空。open 写主角想保住哪两样东西，为什么不能兼顾。"
+                "逐项检查，包括推荐项。即使猜错，行动也应当成立。否则写明条件，不能把猜测当真去通报或据此处置。"
                 "别把提议算成答应。若要推翻已经生效的安排，写明改哪一项。"
             )
         option_length_requirement = resolve_option_length_requirement("zh")
@@ -1744,8 +1747,11 @@ def get_options_only_prompt(
         if overnight:
             action = next_day_actions(language)
             daily_transition_requirement_en = (
-                "\n8. First give settled and open, at most 12 words each. What has taken effect by the end? "
-                "What is left for the protagonist to decide? Distinguish proposals from agreements. "
+                "\n8. Give three short fields, at most 12 words each. In settled, state what the protagonist knows for certain. "
+                "Use unconfirmed for an unverified assumption or pending reply that affects the choice. Leave it empty if none. "
+                "In open, name what the protagonist may have to give up to protect something else. "
+                "Check every action, including the recommendation. "
+                "If it depends on a guess, make it conditional. Never report a guess as a fact. Distinguish proposals from agreements. "
                 "If reversing an agreement, name the term to change."
             )
         option_length_requirement = resolve_option_length_requirement("en")
