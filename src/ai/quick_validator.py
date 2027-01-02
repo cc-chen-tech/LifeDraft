@@ -6,6 +6,7 @@ before the optional AI-based consistency validation.
 
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -117,6 +118,9 @@ class QuickValidator:
         "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢"
         "邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳鲍史唐费廉"
         "岑薛雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄"
+    )
+    ROLE_ALIAS = re.compile(
+        rf"[{re.escape(COMMON_CHINESE_SURNAMES)}](?:老师|经理|医生|律师|主任|老板|师傅|叔|姨|哥|姐)"
     )
     NON_PERSON_NAME_CANDIDATES = {
         "周一",
@@ -330,12 +334,11 @@ class QuickValidator:
 
         # 2. 检查人物名是否在允许列表中
         if available_people:
-            name_issues = self._check_character_names(story_text, available_people, language)
-            warnings.extend(name_issues)  # 作为警告，不阻止生成
-            role_alias_issues = self._check_unapproved_role_aliases(
+            role_alias_issues, alias_warnings = self._check_unapproved_role_aliases(
                 story_text, available_people, language
             )
             issues.extend(role_alias_issues)
+            warnings.extend(alias_warnings)
             required_key_people = self._extract_required_key_people_names(character_settings)
             cast_drift_issues, cast_drift_warnings = self._check_key_people_cast_drift(
                 story_text,
@@ -569,22 +572,75 @@ class QuickValidator:
                 issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
         return issues
 
-    def _check_character_names(
-        self, text: str, available_people: List[str], language: str
-    ) -> List[str]:
-        """Check if character names in text are in the allowed list.
+    @staticmethod
+    def _role_boundaries(text: str) -> dict[int, str]:
+        from src.game.world_projection_coverage import _pos_tokens
 
-        ★ 中文人名识别非常困难，规则方法误报率极高。
-        所以这里只做最基本的检查，不做复杂的启发式检测。
+        boundaries: dict[int, str] = {}
+        offset = 0
+        for word, tag in _pos_tokens(text):
+            boundaries[offset] = tag
+            offset += len(word)
+        if offset != len(text):
+            return {}
+        boundaries[offset] = ""
+        return boundaries
+
+    @classmethod
+    def _title_evidence(
+        cls, text: str, available_people: List[str]
+    ) -> Iterator[tuple[str, bool]]:
+        """A match inside normal words is a hint, not an independent character.
+
+        Use the same local tokenizer as the continuity ledger. Segment at
+        most once, only when a title touches preceding Chinese text. Never
+        retain prose between requests.
         """
-        warnings: list[str] = []
-        # 不再尝试从文本中提取人名，因为误报率太高
-        # 只检查 available_people 中的人名是否出现在文本中（用于其他用途）
-        return warnings
+        boundaries: Optional[dict[int, str]] = None
+        for match in cls.ROLE_ALIAS.finditer(text):
+            alias = match.group()
+            start, end = match.span()
+            # The surname may end an approved name or the title may occur
+            # inside one. Exempt only this occurrence, not the string globally.
+            if any(
+                (len(name) > 1 and text.endswith(name, 0, start + 1))
+                or (
+                    (offset := name.find(alias)) >= 0
+                    and start >= offset
+                    and text.startswith(name, start - offset)
+                )
+                for name in available_people
+            ):
+                continue
+            # Explicit introductions, dialogue and direct transfers of a role
+            # carry independent evidence. A segmenter may join 找钱 even
+            # when the whole phrase is 找钱老板.
+            if (
+                not start or not "\u4e00" <= text[start - 1] <= "\u9fff"
+                or text[start - 1] in "请见找问叫由对给向"
+                or text.endswith(cls.CHINESE_NAME_DISCOURSE_BOUNDARIES, 0, start)
+                or text.startswith(cls.CHINESE_NAME_ROLE_TRANSFER_PREFIXES, end)
+                or re.match(r"(?:说|问|答|道)?[：:][“「『\"]", text[end:end + 4])
+            ):
+                yield alias, True
+                continue
+            if boundaries is None:
+                boundaries = cls._role_boundaries(text)
+            yield alias, start in boundaries and (end in boundaries or boundaries[start] == "nr")
+
+    @classmethod
+    def only_embedded_title(cls, name: str, story: str, language: str, available_people: List[str]) -> bool:
+        """Only an independent mention can support a previously unknown recipient."""
+        if language != "zh" or not available_people or not cls.ROLE_ALIAS.fullmatch(name):
+            return False
+        return not any(
+            candidate == name and direct
+            for candidate, direct in cls._title_evidence(story, available_people)
+        )
 
     def _check_unapproved_role_aliases(
         self, text: str, available_people: List[str], language: str
-    ) -> List[str]:
+    ) -> tuple[List[str], List[str]]:
         """Reject high-confidence named role aliases not present in the cast."""
         if language != "zh":
             allowed = {name.strip().casefold() for name in available_people if name.strip()}
@@ -619,41 +675,29 @@ class QuickValidator:
                     aliases.append(alias)
 
             if not aliases:
-                return []
+                return [], []
             return [
                 "Unapproved named person has a persistent role, dialogue, or responsibility "
                 f"({', '.join(aliases[:3])}); use only the available cast."
-            ]
+            ], []
 
-        surname_class = re.escape(self.COMMON_CHINESE_SURNAMES)
-        role_pattern = "老师|经理|医生|律师|主任|老板|师傅|叔|姨|哥|姐"
         aliases = []
-        for match in re.finditer(rf"([{surname_class}](?:{role_pattern}))", text):
-            alias = match.group(1)
-            # The surname-like character may end an approved name (陈平医生)
-            # or the whole match may be inside it (李叔叔、小陈姐). Only
-            # exempt this occurrence, never a separate 平医生 or 陈姐.
-            if any(
-                (len(name) > 1 and text.endswith(name, 0, match.start() + 1))
-                or (
-                    (offset := name.find(alias)) >= 0
-                    and match.start() >= offset
-                    and text.startswith(name, match.start() - offset)
-                )
-                for name in available_people
-            ):
-                continue
-            if alias not in aliases:
+        uncertain: set[str] = set()
+        for alias, direct in self._title_evidence(text, available_people):
+            if not direct:
+                uncertain.add(alias)
+            elif alias not in aliases:
                 aliases.append(alias)
 
+        warnings = ["疑似名单外人物，称谓词界不明。"] if uncertain.difference(aliases) else []
         if not aliases:
-            return []
+            return [], warnings
 
         return [
             "上一版故事出现名单外命名角色"
             f"（{'、'.join(aliases[:3])}）；请仅使用可用人物列表中的人物，"
             "或使用不带姓名的通用称谓。"
-        ]
+        ], warnings
 
     def _check_key_people_cast_drift(
         self,

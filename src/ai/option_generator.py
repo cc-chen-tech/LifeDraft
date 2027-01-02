@@ -26,6 +26,7 @@ from src.ai.long_story_context import (
 )
 from src.ai.daily_scene import recent_decisions
 from src.ai.models import EventOption, GameEvent
+from src.ai.quick_validator import QuickValidator
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
@@ -1081,7 +1082,7 @@ class OptionGenerator:
                         # 允许故事中已经出现过的人物（AI 可能在之前的轮次中引入了该人物）
                         if (
                             name.lower() in story_text_lower
-                            or name in story_description
+                            and not QuickValidator.only_embedded_title(name, story_description, language, available_people)
                         ):
                             logger.info("Option relationship already appears in story")
                             continue
