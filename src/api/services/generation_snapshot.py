@@ -596,10 +596,18 @@ class GenerationSnapshot:
                 for owner in (latest, live):
                     value = _merge_current_value(field, before, value, getattr(owner, field))
                 setattr(candidate, field, value)
-            # A rewrite, a menu repair, and a failed attempt all retain the
-            # original chapter. Only the first complete publication is metered.
-            if publishes_chapter and not is_complete_daily_event(self.source.current_event_data):
-                publish_chapter(db, self.game_id, (candidate.current_event_data or {})["event_id"])
+            if publishes_chapter:
+                # Prose saved before enrollment may have lost its menu and
+                # have no debit. Replacing that event is still a free revision.
+                previous = self.source.current_event_data or {}
+                event_id = (candidate.current_event_data or {})["event_id"]
+                prose = previous.get("event_description")
+                same_chapter = (
+                    previous.get("event_id") == event_id
+                    and isinstance(prose, str) and bool(prose.strip())
+                )
+                if not same_chapter and not is_complete_daily_event(previous):
+                    publish_chapter(db, self.game_id, event_id)
             # Intermediate generating/failed markers are not playable outcomes.
             if self.regeneration_receipt_id and candidate.resume_view is None:
                 if not is_complete_daily_event(candidate.current_event_data):

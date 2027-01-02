@@ -133,6 +133,49 @@ class TestGeneratedChapters:
                 result = await api.post(f"{url}/event-sync")
                 assert result.status_code == 200 and _remaining(uid) == 9
 
+    @pytest.mark.parametrize("daily", [True, False])
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("spent", [0, 3])
+    async def test_replacing_pre_enrollment_prose_with_missing_options_is_free(
+        self, daily, stream, spent, monkeypatch
+    ):
+        from src.database.singletons import get_game_db
+
+        monkeypatch.setenv("ENABLE_PROTECT_NARRATIVE_CANDIDATES", "true")
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true" if daily else "false")
+        with saved_story(*GENERATION, daily=daily) as (game_id, uid, loop, calls):
+            state = loop.player_state
+            state.current_event_data = dict(state.current_event_data, options=[])
+            db = get_game_db()
+            assert db.save_game_progress(game_id, state)
+            loop.load_game(db.load_saved_game(game_id, uid), resume_workers=False)
+            assert loop.current_event and not loop.current_event.options
+            _enroll(uid, spent=spent)
+            url = f"/api/games/{game_id}/regenerate"
+            async with client(uid) as api:
+                if stream:
+                    assert "event: complete" in (await api.get(f"{url}-stream")).text
+                else:
+                    assert (await api.post(url, json={"language": "zh"})).status_code == 200
+            saved = snapshots(game_id)[-1]["current_event_data"]
+            assert calls and saved["event_id"] == "tower" and saved["revision"] == 2
+            assert saved["options"] and _remaining(uid) == 3 - spent
+
+    @pytest.mark.parametrize("daily", [True, False])
+    @pytest.mark.parametrize("spent", [0, 3])
+    async def test_regenerate_without_a_saved_chapter_requires_one_credit(self, daily, spent):
+        with saved_story(*GENERATION, daily=daily, current=False) as (game_id, uid, loop, calls):
+            _enroll(uid, spent=spent)
+            url = f"/api/games/{game_id}/regenerate"
+            async with client(uid) as api:
+                result = await api.post(url, json={"language": "zh"})
+            if spent == 3:
+                assert result.status_code == 402 and not calls and _remaining(uid) == 0
+            else:
+                assert result.status_code == 200 and calls
+                assert snapshots(game_id)[-1]["current_event_data"]["options"]
+                assert _remaining(uid) == 2
+
     async def test_replacing_existing_text_and_recovering_the_reply_do_not_double_charge(self):
         with saved_story(*GENERATION, current=True) as (game_id, uid, loop, calls):
             _enroll(uid)
